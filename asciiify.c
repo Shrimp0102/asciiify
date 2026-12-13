@@ -14,12 +14,16 @@
  *      makes the color output faithful (the test suite verifies it is
  *      bit-exact against the source averages; no nearest-neighbor loss)
  *   5. per cell: Rec.709 luma of the averaged color picks a glyph from
- *      the luminance ramp; optional dithering (Floyd-Steinberg or
- *      Bayer) across cells improves tonal gradation in low-color modes
- *   6. edges: 3x3 blur -> full-resolution Sobel -> per-cell max-pooled
- *      gradient magnitude. Cells above the threshold get directional
- *      block glyphs (vertical/horizontal eighths) scaled by edge
- *      strength, so structure reads as concrete ink instead of mush.
+ *      the luminance ramp; optional unsharp mask (--sharpen) boosts the
+ *      local contrast of that glyph luma; optional dithering
+ *      (Floyd-Steinberg or Bayer) across cells improves tonal gradation
+ *      in low-color modes
+ *   6. edges: 3x3 blur -> full-resolution Scharr -> per-cell pooling with
+ *      a p90-equivalent agreement gate (isolated hot pixels can't fire).
+ *      Cells with real structure above threshold get directional glyphs
+ *      -- vertical/horizontal eighths scaled by edge strength, diagonals
+ *      as fixed U+2571/U+2572 strokes -- so structure reads as concrete
+ *      ink instead of mush.
  *   7. emit ANSI SGR sequences with diff tracking (a color code is only
  *      written when it changes) to keep output small.
  *
@@ -47,7 +51,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-#define VERSION "1.0.0"
+#define VERSION "1.1.0"
 
 /* Refuse to decode images larger than this: stb allocates ~4 bytes per
  * pixel (plus slack) and we allocate more buffers on top, so absurd
@@ -81,6 +85,11 @@ static const char *EDGE_V =
 static const char *EDGE_H =
     "\xe2\x96\x81\xe2\x96\x82\xe2\x96\x83\xe2\x96\x84"
     "\xe2\x96\x85\xe2\x96\x86\xe2\x96\x87\xe2\x96\x88";
+/* Diagonals for 4-way orientation: fixed-stroke box-drawing diagonals
+ * (no graded diagonal set exists, so the eighth-block strength ramp
+ * above applies to the axis-aligned pair only). */
+static const char *EDGE_SLASH = "\xe2\x95\xb1"; /* U+2571 */
+static const char *EDGE_BACK = "\xe2\x95\xb2";  /* U+2572 */
 
 /* ------------------------------------------------------------------ */
 /* Options                                                             */
@@ -88,7 +97,7 @@ static const char *EDGE_H =
 
 enum { MODE_TRUECOLOR = 0, MODE_BGFILL, MODE_256, MODE_LUMA, MODE_PLAIN };
 enum { OPT_BRIGHTNESS = 256, OPT_CONTRAST, OPT_SATURATION, OPT_BG,
-       OPT_EXTRACTOR, OPT_PLAIN };
+       OPT_EXTRACTOR, OPT_PLAIN, OPT_SHARPEN, OPT_PERCEPTUAL };
 
 typedef struct {
     int cols;         /* output width in columns; 0 = auto (terminal) */
@@ -105,6 +114,8 @@ typedef struct {
     int bg_set;       /* composite alpha onto --bg color              */
     int bg_r, bg_g, bg_b;
     double gamma;     /* midtone curve for glyph mapping; 1.0 = off   */
+    double sharpen;   /* luma unsharp mask 0.0-2.0; glyph channel only */
+    int perceptual;   /* 1 = CIE L* ramp-index luma; 0 = Rec.709 */
 } Options;
 
 static void usage(FILE *out)
@@ -135,6 +146,10 @@ static void usage(FILE *out)
         "                     (default: alpha ignored)\n"
         "      --gamma N        midtone curve for glyph mapping\n"
         "                     (0.2-5.0, default 1.0; >1 lifts shadows)\n"
+        "      --sharpen N      luma unsharp mask for glyphs\n"
+        "                     (0.0-2.0, default 0.0; boosts edge contrast)\n"
+        "      --perceptual     index ramp by CIE L* lightness\n"
+        "                     (default: Rec.709; evens out dark midtones)\n"
         "      --color-extractor E   average (default) | median\n"
         "      --plain          plain text: glyphs only, no ANSI\n"
         "  -h, --help         show this help\n"
@@ -228,7 +243,7 @@ static int utf8_valid(const char *s)
 /* Image helpers                                                       */
 /* ------------------------------------------------------------------ */
 
-/* 3x3 blur [1,2,1;2,4,2;1,2,1]/16 — denoises luma before Sobel so edge
+/* 3x3 blur [1,2,1;2,4,2;1,2,1]/16 — denoises luma before Scharr so edge
  * detection fires on structure, not sensor noise. Borders are clamped. */
 static void blur3x3(const unsigned char *src, unsigned char *dst, int w, int h)
 {
@@ -250,13 +265,18 @@ static void blur3x3(const unsigned char *src, unsigned char *dst, int w, int h)
     }
 }
 
+/* Scharr derivative kernels, [3,10,3] weights: better rotational symmetry
+ * than Sobel [1,2,1] (the center row carries 10/16 of the response).
+ * Sign convention unchanged: gx > 0 where luma rises to the right,
+ * gy > 0 where it rises downward. Max |g| = 16*255 = 4080. */
 static inline int sobel_gx(const unsigned char *b, int w, int h, int x, int y)
 {
     int xm = x > 0 ? x - 1 : 0, xp = x < w - 1 ? x + 1 : w - 1;
     int ym = y > 0 ? y - 1 : 0, yp = y < h - 1 ? y + 1 : h - 1;
     const unsigned char *r0 = b + (size_t)ym * w, *r1 = b + (size_t)y * w,
                       *r2 = b + (size_t)yp * w;
-    return (r0[xp] + 2 * r1[xp] + r2[xp]) - (r0[xm] + 2 * r1[xm] + r2[xm]);
+    return (3 * r0[xp] + 10 * r1[xp] + 3 * r2[xp]) -
+           (3 * r0[xm] + 10 * r1[xm] + 3 * r2[xm]);
 }
 
 static inline int sobel_gy(const unsigned char *b, int w, int h, int x, int y)
@@ -264,7 +284,8 @@ static inline int sobel_gy(const unsigned char *b, int w, int h, int x, int y)
     int xm = x > 0 ? x - 1 : 0, xp = x < w - 1 ? x + 1 : w - 1;
     int ym = y > 0 ? y - 1 : 0, yp = y < h - 1 ? y + 1 : h - 1;
     const unsigned char *r0 = b + (size_t)ym * w, *r2 = b + (size_t)yp * w;
-    return (r2[xm] + 2 * r2[x] + r2[xp]) - (r0[xm] + 2 * r0[x] + r0[xp]);
+    return (3 * r2[xm] + 10 * r2[x] + 3 * r2[xp]) -
+           (3 * r0[xm] + 10 * r0[x] + 3 * r0[xp]);
 }
 
 /* ------------------------------------------------------------------ */
@@ -614,7 +635,8 @@ int main(int argc, char **argv)
         .cols = 0, .aspect = 2.0, .edge_thresh = 64, .mode = MODE_TRUECOLOR,
         .ramp = NULL, .invert = 0, .dither = 0, .brightness = 0,
         .contrast = 100, .saturation = 100, .extractor = 0, .bg_set = 0,
-        .bg_r = 0, .bg_g = 0, .bg_b = 0, .gamma = 1.0
+        .bg_r = 0, .bg_g = 0, .bg_b = 0, .gamma = 1.0, .sharpen = 0.0,
+        .perceptual = 0
     };
     const char *imgpath = NULL;
 
@@ -632,6 +654,8 @@ int main(int argc, char **argv)
         { "bg", required_argument, 0, OPT_BG },
         { "color-extractor", required_argument, 0, OPT_EXTRACTOR },
         { "gamma", required_argument, 0, 'Y' },
+        { "sharpen", required_argument, 0, OPT_SHARPEN },
+        { "perceptual", no_argument, 0, OPT_PERCEPTUAL },
         { "plain", no_argument, 0, OPT_PLAIN },
         { "help", no_argument, 0, 'h' },
         { "version", no_argument, 0, 'V' },
@@ -767,6 +791,16 @@ int main(int argc, char **argv)
                 return 1;
             }
             break;
+        case OPT_SHARPEN:
+            opt.sharpen = atof(optarg);
+            if (!(opt.sharpen >= 0.0 && opt.sharpen <= 2.0)) {
+                fprintf(stderr, "asciiify: --sharpen must be 0.0-2.0\n");
+                return 1;
+            }
+            break;
+        case OPT_PERCEPTUAL:
+            opt.perceptual = 1;
+            break;
         case OPT_PLAIN:
             opt.mode = MODE_PLAIN;
             break;
@@ -804,6 +838,7 @@ int main(int argc, char **argv)
     int *cell_r = NULL, *cell_g = NULL, *cell_b = NULL, *cell_l = NULL;
     int (*hist)[256] = NULL;
     double *dl = NULL;
+    double *sh = NULL;   /* unsharp-masked glyph luma (--sharpen > 0 only) */
     unsigned char *blur = NULL, *luma = NULL;
     char *rowbuf = NULL;
     int rc = 0;
@@ -995,8 +1030,53 @@ int main(int argc, char **argv)
             cell_r[ci] = ar;
             cell_g[ci] = ag;
             cell_b[ci] = ab;
-            cell_l[ci] = (2126 * ar + 7152 * ag + 722 * ab) / 10000;
+            if (opt.perceptual) {
+                /* CIE L* (perceptually uniform lightness) of the cell
+                 * color, scaled 0..255 for ramp indexing. rgb_to_lab
+                 * decodes the gamma-encoded averages to linear light
+                 * (srgb_lin) first, so dark midtones and shadows get
+                 * even glyph separation instead of bunching up. Glyph/
+                 * luma channel only: cell_r/g/b and every truecolor
+                 * emission are untouched; default (0) keeps Rec.709. */
+                double lab[3];
+                rgb_to_lab(ar, ag, ab, lab);
+                int lv = (int)(lab[0] * 255.0 / 100.0 + 0.5);
+                cell_l[ci] = lv < 0 ? 0 : (lv > 255 ? 255 : lv);
+            } else {
+                cell_l[ci] = (2126 * ar + 7152 * ag + 722 * ab) / 10000;
+            }
         }
+    }
+
+    /* ---- optional unsharp mask on the glyph luma grid (--sharpen).
+     * 3x3 blur of the cell-luma grid (borders clamp, matching the
+     * pixel-space edge blur), then luma + amount*(luma - blur).
+     * Strictly the glyph channel: cell_r/g/b and every emitted color
+     * are untouched, and amount == 0 leaves this NULL so the default
+     * integer glyph path stays bit-identical. ---- */
+    if (opt.sharpen > 0.0) {
+        sh = malloc(ncell * sizeof(double));
+        if (!sh) {
+            fprintf(stderr, "asciiify: out of memory\n");
+            rc = 1;
+            goto cleanup;
+        }
+        for (int y = 0; y < rows; y++)
+            for (int x = 0; x < cols; x++) {
+                size_t i = (size_t)y * cols + x;
+                double sum = 0.0;
+                for (int dy = -1; dy <= 1; dy++)
+                    for (int dx = -1; dx <= 1; dx++) {
+                        int yy = y + dy, xx = x + dx;
+                        if (yy < 0) yy = 0;
+                        if (yy >= rows) yy = rows - 1;
+                        if (xx < 0) xx = 0;
+                        if (xx >= cols) xx = cols - 1;
+                        sum += cell_l[(size_t)yy * cols + xx];
+                    }
+                double cl = (double)cell_l[i];
+                sh[i] = cl + opt.sharpen * (cl - sum / 9.0);
+            }
     }
 
     /* ---- optional dithering on the cell luma grid: Floyd-Steinberg
@@ -1016,8 +1096,8 @@ int main(int argc, char **argv)
              * luma first, then applies gamma). Gamma on the raw luma plus
              * a post-quantization index flip produced a different midtone
              * mapping whenever --invert and --gamma met --dither. */
-            double l = opt.invert ? 255.0 - (double)cell_l[i]
-                                  : (double)cell_l[i];
+            double base = sh ? sh[i] : (double)cell_l[i];
+            double l = opt.invert ? 255.0 - base : base;
             if (opt.gamma != 1.0)
                 l = 255.0 * pow(l / 255.0, 1.0 / opt.gamma);
             dl[i] = l;
@@ -1078,9 +1158,12 @@ int main(int argc, char **argv)
         blur3x3(luma, blur, w, h);
     }
 
-    /* Sobel magnitude normalization: max |grad| = 4*255*sqrt(2) ~= 1442.5,
+    /* Scharr magnitude normalization: max |grad| = 16*255*sqrt(2) ~= 5770.0,
      * mapped onto the user-facing 0..255 edge scale. */
-    const double NORM = 255.0 / 1442.5;
+    const double NORM = 255.0 / (16.0 * 255.0 * sqrt(2.0));
+    /* 4-way orientation sector boundary: tan(67.5 deg) = 1 + sqrt(2),
+     * giving four equal 45-degree wedges (V / H / two diagonals). */
+    const double DIAG_RATIO = 1.0 + sqrt(2.0);
     double tnorm = (double)opt.edge_thresh / NORM;
     double thresh2 = tnorm * tnorm;
     int edge_on = opt.edge_thresh > 0;
@@ -1116,24 +1199,50 @@ int main(int argc, char **argv)
             int ar = cell_r[ci], ag = cell_g[ci], ab = cell_b[ci];
             int al = cell_l[ci];
 
-            /* edge pass: max-pooled Sobel over the cell footprint */
-            int use_edge = 0, ev = 1, eidx = 0;
+            /* edge pass: Scharr over the cell footprint, agreement-gated */
+            int use_edge = 0, eorient = 0, eidx = 0;
             if (edge_on) {
-                int best2 = 0, bgx = 0, bgy = 0;
+                int best2 = 0, bgx = 0, bgy = 0, above = 0;
+                /* p90-equivalent agreement gate, no sort: the nearest-rank
+                 * 90th percentile of this cell's m2 values reaches thresh2
+                 * iff at least N - ceil(0.9 N) + 1 pixels do, so counting
+                 * pixels above threshold IS the percentile test. Isolated
+                 * hot pixels (1-2 px in a normal cell) can't reach it.
+                 * Orientation/strength still come from the strongest pixel,
+                 * so genuine edges render exactly as under max-pooling. */
+                long npix = (long)(px1 - px0) * (long)(py1 - py0);
+                long kmin = npix - (9 * npix + 9) / 10 + 1;
                 for (int y = py0; y < py1; y++)
                     for (int x = px0; x < px1; x++) {
                         int gx = sobel_gx(blur, w, h, x, y);
                         int gy = sobel_gy(blur, w, h, x, y);
                         int m2 = gx * gx + gy * gy;
+                        if ((double)m2 >= thresh2)
+                            above++;
                         if (m2 > best2) {
                             best2 = m2;
                             bgx = gx;
                             bgy = gy;
                         }
                     }
-                if ((double)best2 >= thresh2) {
+                if (above >= kmin && (double)best2 >= thresh2) {
                     use_edge = 1;
-                    ev = (abs(bgx) >= abs(bgy));
+                    /* 4-way orientation (eorient): the edge runs
+                     * perpendicular to the gradient. Axis-dominant
+                     * gradients (|g| ratio >= tan 67.5 deg) select the
+                     * vertical/horizontal eighth ramps; the rest are
+                     * diagonals, split by gradient sign: same signs ->
+                     * slash (U+2571), opposite -> backslash (U+2572),
+                     * in y-down image coordinates. */
+                    double ax = fabs((double)bgx), ay = fabs((double)bgy);
+                    if (ax >= DIAG_RATIO * ay)
+                        eorient = 0; /* vertical   */
+                    else if (ay >= DIAG_RATIO * ax)
+                        eorient = 1; /* horizontal */
+                    else if ((bgx < 0) == (bgy < 0))
+                        eorient = 2; /* slash      */
+                    else
+                        eorient = 3; /* backslash  */
                     double mag = sqrt((double)best2) * NORM; /* 0..255 */
                     double span = 255.0 - (double)opt.edge_thresh;
                     if (span < 1.0)
@@ -1150,7 +1259,13 @@ int main(int argc, char **argv)
             const char *cp;
             int clen;
             if (use_edge) {
-                cp = utf8_nth(ev ? EDGE_V : EDGE_H, eidx, &clen);
+                if (eorient < 2)
+                    cp = utf8_nth(eorient == 0 ? EDGE_V : EDGE_H,
+                                  eidx, &clen);
+                else {
+                    cp = (eorient == 2) ? EDGE_SLASH : EDGE_BACK;
+                    clen = 3; /* U+2571 / U+2572: fixed 3-byte stroke */
+                }
             } else if (dl) {
                 /* dithered: dl holds the (inverted, gamma-adjusted)
                  * dithered luma; re-derive the glyph index with rounding
@@ -1161,6 +1276,23 @@ int main(int argc, char **argv)
                     idx = 0;
                 if (idx > ramp_len - 1)
                     idx = ramp_len - 1;
+                cp = utf8_nth(ramp, idx, &clen);
+            } else if (sh) {
+                /* --sharpen: unsharp-masked glyph luma (double precision),
+                 * then invert/gamma as usual. Glyph channel only; emitted
+                 * colors remain the exact cell averages. */
+                double l = opt.invert ? 255.0 - sh[ci] : sh[ci];
+                if (l < 0.0) l = 0.0;
+                if (l > 255.0) l = 255.0;
+                int idx;
+                if (opt.gamma == 1.0) {
+                    idx = (int)(l * (ramp_len - 1) / 255.0 + 0.5);
+                } else {
+                    double t = pow(l / 255.0, 1.0 / opt.gamma);
+                    idx = (int)(t * (ramp_len - 1) + 0.5);
+                }
+                if (idx < 0) idx = 0;
+                if (idx > ramp_len - 1) idx = ramp_len - 1;
                 cp = utf8_nth(ramp, idx, &clen);
             } else {
                 int lc = opt.invert ? 255 - al : al;
@@ -1277,6 +1409,7 @@ cleanup:
     free(cell_l);
     free(hist);
     free(dl);
+    free(sh);
     free(blur); /* luma aliases into this allocation when edges are on */
     free(rowbuf);
     return rc;

@@ -1,8 +1,8 @@
 # asciiify
 
 Render any image as colored ASCII in your terminal. Single C file, no runtime
-dependencies beyond libc, truecolor output, Sobel edge enhancement,
-Floyd–Steinberg dithering.
+dependencies beyond libc, truecolor output, Scharr edge enhancement, dithering
+(Floyd–Steinberg / ordered / blue-noise), and glyph clarity controls.
 
 ![asciiify: input vs output](docs/demo-hero.png)
 
@@ -17,9 +17,15 @@ directional block glyphs.*
   The test suite verifies the emitted colors match the source averages
   bit-for-bit. An optional median extractor (`--color-extractor median`)
   trades that guarantee for outlier-robust sampling.
-- **Concrete edges.** Full-resolution Sobel gradients, max-pooled per cell,
-  rendered as vertical/horizontal eighth-block glyphs scaled by edge strength.
-  Structure reads as ink instead of mush.
+- **Concrete edges.** Full-resolution Scharr gradients (rotationally
+  symmetric), 90th-percentile pooled per cell so lone hot pixels can't trigger
+  false edges, rendered as directional eighth-block glyphs — vertical,
+  horizontal, and diagonal — scaled by edge strength. Structure reads as ink
+  instead of mush.
+- **Glyph clarity controls.** `--sharpen N` unsharp-masks cell luma to boost
+  contrast at region boundaries; `--perceptual` indexes the ramp by CIE L*
+  instead of Rec.709 so dark midtones and shadows separate evenly. Both change
+  only glyph selection — emitted colors stay bit-exact.
 - **Floyd–Steinberg and Bayer dithering.** `--dither` diffuses quantization
   error across the cell grid; `--dither=bayer` uses ordered 8×8 thresholding
   for a finer, screen-door texture; `--dither=blue` uses a best-candidate
@@ -28,7 +34,7 @@ directional block glyphs.*
 - **Preprocessing.** `--brightness`, `--contrast`, `--saturation` adjust the
   image before sampling; `--bg R,G,B` composites alpha transparency onto a
   background color instead of ignoring it.
-- **Minimal resources.** One `.c` file, ~93 KB binary, no libraries beyond
+- **Minimal resources.** One `.c` file, ~96 KB binary, no libraries beyond
   libc + libm, single pass over the image. A 4K frame renders in ~0.3 s.
 - **Aspect-correct geometry.** Accounts for terminal glyphs being ~2:1
   (tunable with `--aspect`).
@@ -57,7 +63,7 @@ diffusion turns flat ramp banding into smooth tonal gradation:
 ![dither comparison](docs/demo-dither.png)
 
 The full pipeline on a landscape scene — input beside `asciiify -w 110`
-(truecolor, Sobel edges on):
+(truecolor, Scharr edges on):
 
 ![landscape demo](docs/demo-landscape.png)
 
@@ -191,6 +197,8 @@ asciiify [options] -          # read image from stdin
 | `--bg R,G,B` | composite image alpha onto this color | alpha ignored |
 | `--color-extractor E` | `average` \| `median` | `average` |
 | `--gamma N` | midtone curve for glyph mapping, 0.2–5.0 (>1 lifts shadows) | `1.0` |
+| `--sharpen N` | luma unsharp mask for glyph contrast, 0.0–2.0 | `0.0` |
+| `--perceptual` | index the ramp by CIE L* instead of Rec.709 | Rec.709 |
 | `--plain` | plain text: glyphs only, no ANSI escapes | off |
 
 Examples:
@@ -205,6 +213,8 @@ asciiify --dither=blue -m luma gradient.png   # blue-noise grain
 asciiify --contrast 140 --brightness 20 dark-photo.jpg
 asciiify --bg 255,255,255 logo.png      # flatten transparency onto white
 asciiify --gamma 1.8 dark-photo.jpg    # lift shadows in the glyph texture
+asciiify --sharpen 0.6 photo.jpg       # boost glyph contrast at region edges
+asciiify --perceptual photo.jpg        # CIE L* ramp indexing, even dark midtones
 asciiify --plain -w 200 photo.jpg > ascii.txt   # no ANSI, safe for pipes/diffs
 ffmpeg -i video.mp4 -frames:v 1 -f image2 - | asciiify -
 ```
@@ -239,17 +249,20 @@ Ramps are ordered dark → light. A custom ramp is any string of glyphs, e.g.
    pixels inside it. This is the color-correctness guarantee — downscaling by
    averaging preserves the mean color exactly, where nearest-neighbor sampling
    would pick one arbitrary pixel's color.
-5. **Texture**: Rec.709 luma of the averaged color indexes a glyph ramp
-   (dark → light), giving every cell a character weighted by brightness.
-   With `--dither`, Floyd–Steinberg error diffusion (or Bayer ordered
+5. **Texture**: Rec.709 luma of the averaged color — or CIE L* with
+   `--perceptual`, which spreads dark midtones more evenly — indexes a glyph
+   ramp (dark → light), giving every cell a character weighted by brightness.
+   `--sharpen N` can unsharp-mask that luma to boost contrast at region
+   boundaries. With `--dither`, Floyd–Steinberg error diffusion (or Bayer ordered
    thresholding with `--dither=bayer`) runs across the cell grid
    first — only the glyph channel is dithered; emitted colors stay exact.
-6. **Edges**: a 3×3 blur denoises luma, Sobel runs at *full resolution*, and
-   each cell takes the **max-pooled** gradient magnitude and direction. Cells
-   above the threshold get a directional eighth-block glyph (`▏▎▍▌▋▊▉█` for
-   vertical edges, `▁▂▃▄▅▆▇█` for horizontal), with fill level scaled by edge
-   strength. Max-pooling matters because edges are thin — averaging them
-   would dilute them away.
+6. **Edges**: a 3×3 blur denoises luma, Scharr runs at *full resolution*,
+   and each cell takes the **90th-percentile** gradient magnitude (robust to lone
+   hot pixels) plus a 4-way direction. Cells above the threshold get a
+   directional eighth-block glyph — `▏▎▍▌▋▊▉█` vertical, `▁▂▃▄▅▆▇█` horizontal,
+   fixed-stroke `╱` `╲` diagonals — with fill level scaled by edge strength.
+   Percentile pooling matters because edges are thin: averaging dilutes them,
+   but a raw per-pixel max lets noise through.
 7. **Emit**: ANSI SGR sequences are diff-tracked — a color code is only
    written when it changes — so output size scales with color transitions,
    not cell count.
@@ -264,15 +277,15 @@ Measured with `gcc -O2`, single core, PNG decode included:
 | 960×640 | 200 cols | 0.030 s | 6 MB |
 | 3840×2160 | 200 cols | 0.29 s | 57 MB |
 
-The binary is ~93 KB and has no runtime dependencies.
+The binary is ~96 KB and has no runtime dependencies.
 
 ## Fonts
 
-Edge glyphs use the Unicode Block Elements range (`▁▂▃▄▅▆▇█`, `▏▎▍▌▋▊▉█`),
-which most modern monospace fonts include (Fira Code, JetBrains Mono,
-Iosevka, Cascadia, …). The `dots` ramp uses Braille patterns (U+2800–U+28FF),
-also widely covered. If you see tofu boxes, switch to a font with Block
-Elements / Braille coverage.
+Edge glyphs use the Unicode Block Elements range (`▁▂▃▄▅▆▇█`, `▏▎▍▌▋▊▉█`)
+and the Box Drawing diagonals `╱` `╲` (U+2571–U+2572), which most modern
+monospace fonts include (Fira Code, JetBrains Mono, Iosevka, Cascadia, …).
+The `dots` ramp uses Braille patterns (U+2800–U+28FF), also widely covered.
+If you see tofu boxes, switch to a font with Block Elements / Braille coverage.
 
 ## Comparison
 
@@ -289,9 +302,13 @@ that *proves* color fidelity — small enough to audit, embed, or vendor.
 - grid geometry (cols/rows/aspect math)
 - SGR emission and stdin piping
 - all four output modes
-- v0.2 flags: dithering (verifies the texture actually changes), brightness /
-  contrast / saturation (verifies output changes), alpha compositing, median
-  extractor, braille `dots` ramp, and rejection of out-of-range values
+- dithering (`fs`/`bayer`/`blue` — verifies the texture actually changes),
+  preprocessing (brightness/contrast/saturation), alpha compositing (`--bg`),
+  median extractor, braille `dots` ramp
+- `--sharpen` and `--perceptual`: glyph texture changes while emitted truecolor
+  SGR colors stay bit-identical; out-of-range `--sharpen` values are rejected
+- 4-way edge orientation: synthetic diagonal fixtures verify `╱`/`╲` are
+  classified by gradient angle with no cross-talk
 - **color accuracy**: `test/check_colors.py` re-implements the cell geometry
   and rounding in Python, parses the emitted ANSI stream, and asserts every
   cell matches the source image's box average (currently exact, delta 0).

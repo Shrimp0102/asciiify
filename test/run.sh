@@ -31,6 +31,8 @@ if command -v ffmpeg >/dev/null 2>&1; then
     [ -f "$GEN/testsrc.png" ] || ffmpeg -v error -f lavfi -i "testsrc2=size=640x480:rate=1" -frames:v 1 "$GEN/testsrc.png" -y
     [ -f "$GEN/bars.png" ] || ffmpeg -v error -f lavfi -i "smptebars=size=640x480" -frames:v 1 "$GEN/bars.png" -y
     [ -f "$GEN/mandelbrot.png" ] || ffmpeg -v error -f lavfi -i "mandelbrot=size=960x640" -frames:v 1 "$GEN/mandelbrot.png" -y
+    [ -f "$GEN/diagA.png" ] || ffmpeg -v error -f lavfi -i "color=c=black:s=640x480,format=gray,geq=lum='if(gt(X+Y,560),255,0)'" -frames:v 1 "$GEN/diagA.png" -y
+    [ -f "$GEN/diagB.png" ] || ffmpeg -v error -f lavfi -i "color=c=black:s=640x480,format=gray,geq=lum='if(gt(4*Y,3*X),255,0)'" -frames:v 1 "$GEN/diagB.png" -y
 fi
 
 if [ -f "$GEN/testsrc.png" ]; then
@@ -157,6 +159,40 @@ if [ -f "$GEN/testsrc.png" ]; then
         pass "color accuracy (exact cell averages)"
     else
         echo "skip: color accuracy check (python3/PIL unavailable)"
+    fi
+
+    # v0.4: --sharpen luma unsharp mask (texture change, color invariance, range validation)
+    $BIN -w 80 -m luma -e 0 "$IMG" > "$OUT/sharp_base.txt"
+    $BIN -w 80 -m luma -e 0 --sharpen 0.8 "$IMG" > "$OUT/sharp_on.txt"
+    cmp -s "$OUT/sharp_base.txt" "$OUT/sharp_on.txt" && fail "--sharpen did not change glyph texture"
+    $BIN -w 60 "$IMG" | grep -oE '38;2;[0-9]+;[0-9]+;[0-9]+' > "$OUT/sharp_sgr_base.txt"
+    $BIN -w 60 --sharpen 0.8 "$IMG" | grep -oE '38;2;[0-9]+;[0-9]+;[0-9]+' > "$OUT/sharp_sgr_on.txt"
+    cmp -s "$OUT/sharp_sgr_base.txt" "$OUT/sharp_sgr_on.txt" || fail "--sharpen altered truecolor SGR colors"
+    $BIN --sharpen 2.5 "$IMG" >/dev/null 2>&1 && fail "--sharpen accepted 2.5 (>2.0)"
+    $BIN --sharpen -0.5 "$IMG" >/dev/null 2>&1 && fail "--sharpen accepted -0.5 (<0)"
+    $BIN --sharpen 2.0 "$IMG" >/dev/null 2>&1 || fail "--sharpen rejected boundary 2.0"
+    pass "--sharpen (texture change + color invariance + range validation)"
+
+    # v0.4: --perceptual CIE L* ramp indexing (texture change, color invariance)
+    $BIN -w 80 -m luma -e 0 --perceptual "$IMG" > "$OUT/perc.txt"
+    cmp -s "$OUT/sharp_base.txt" "$OUT/perc.txt" && fail "--perceptual did not change glyph texture"
+    $BIN -w 60 --perceptual "$IMG" | grep -oE '38;2;[0-9]+;[0-9]+;[0-9]+' > "$OUT/perc_sgr.txt"
+    cmp -s "$OUT/sharp_sgr_base.txt" "$OUT/perc_sgr.txt" || fail "--perceptual altered truecolor SGR colors"
+    pass "--perceptual (texture change + color invariance)"
+
+    # v0.4: 4-way edge orientation (diagonal glyphs classified by gradient angle)
+    if [ -f "$GEN/diagA.png" ] && [ -f "$GEN/diagB.png" ]; then
+        $BIN -w 120 -e 64 "$GEN/diagA.png" > "$OUT/diagA.txt"
+        $BIN -w 120 -e 64 "$GEN/diagB.png" > "$OUT/diagB.txt"
+        NA=$(grep -o '╱' "$OUT/diagA.txt" | wc -l)
+        NB=$(grep -o '╱' "$OUT/diagB.txt" | wc -l)
+        CA=$(grep -o '╲' "$OUT/diagA.txt" | wc -l)
+        CB=$(grep -o '╲' "$OUT/diagB.txt" | wc -l)
+        [ "$NA" -gt 0 ] || fail "anti-diagonal edge produced no slash glyph"
+        [ "$CA" -eq 0 ] || fail "backslash glyph leaked onto anti-diagonal edge"
+        [ "$CB" -gt 0 ] || fail "main-diagonal edge produced no backslash glyph"
+        [ "$NB" -eq 0 ] || fail "slash glyph leaked onto main-diagonal edge"
+        pass "4-way edges (slash/backslash orientation selectivity)"
     fi
 fi
 
