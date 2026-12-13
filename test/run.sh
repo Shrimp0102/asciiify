@@ -194,6 +194,16 @@ if [ -f "$GEN/testsrc.png" ]; then
         [ "$NB" -eq 0 ] || fail "slash glyph leaked onto main-diagonal edge"
         pass "4-way edges (slash/backslash orientation selectivity)"
     fi
+
+    # v1.1.1 regression guard: the percentile agreement gate must not
+    # suppress natural-image edges at the default threshold (a too-strict
+    # gate once rendered zero edge glyphs on this photo-fraction fixture).
+    if [ -f "$GEN/mandelbrot.png" ]; then
+        $BIN -w 90 "$GEN/mandelbrot.png" > "$OUT/mandel_edge.txt"
+        NE=$(grep -o '[╱╲▁▂▃▄▅▆▇█▉▊▋▌▍▎▏]' "$OUT/mandel_edge.txt" | wc -l)
+        [ "$NE" -gt 30 ] || fail "edge sensitivity regression: only $NE edge glyphs at default threshold (want > 30)"
+        pass "edge sensitivity at default threshold (mandelbrot fixture)"
+    fi
 fi
 
 echo "ALL TESTS PASSED"

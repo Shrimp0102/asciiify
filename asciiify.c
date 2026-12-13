@@ -51,7 +51,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-#define VERSION "1.1.0"
+#define VERSION "1.1.1"
 
 /* Refuse to decode images larger than this: stb allocates ~4 bytes per
  * pixel (plus slack) and we allocate more buffers on top, so absurd
@@ -1208,10 +1208,14 @@ int main(int argc, char **argv)
                  * iff at least N - ceil(0.9 N) + 1 pixels do, so counting
                  * pixels above threshold IS the percentile test. Isolated
                  * hot pixels (1-2 px in a normal cell) can't reach it.
+                 * Floored at 4 px: a thin genuine edge crossing a large
+                 * cell covers far under 10% of it, and a strict p90 would
+                 * suppress every photo edge at the default threshold.
                  * Orientation/strength still come from the strongest pixel,
                  * so genuine edges render exactly as under max-pooling. */
                 long npix = (long)(px1 - px0) * (long)(py1 - py0);
                 long kmin = npix - (9 * npix + 9) / 10 + 1;
+                if (kmin > 4) kmin = 4;
                 for (int y = py0; y < py1; y++)
                     for (int x = px0; x < px1; x++) {
                         int gx = sobel_gx(blur, w, h, x, y);

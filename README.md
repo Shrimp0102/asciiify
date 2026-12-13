@@ -18,10 +18,10 @@ directional block glyphs.*
   bit-for-bit. An optional median extractor (`--color-extractor median`)
   trades that guarantee for outlier-robust sampling.
 - **Concrete edges.** Full-resolution Scharr gradients (rotationally
-  symmetric), 90th-percentile pooled per cell so lone hot pixels can't trigger
-  false edges, rendered as directional eighth-block glyphs — vertical,
-  horizontal, and diagonal — scaled by edge strength. Structure reads as ink
-  instead of mush.
+  symmetric), pooled per cell behind a 90th-percentile agreement gate floored
+  at 4 pixels — lone hot pixels can't trigger false edges, yet thin real edges
+  survive — rendered as directional eighth-block glyphs: vertical, horizontal,
+  and diagonal, scaled by edge strength. Structure reads as ink instead of mush.
 - **Glyph clarity controls.** `--sharpen N` unsharp-masks cell luma to boost
   contrast at region boundaries; `--perceptual` indexes the ramp by CIE L*
   instead of Rec.709 so dark midtones and shadows separate evenly. Both change
@@ -257,12 +257,15 @@ Ramps are ordered dark → light. A custom ramp is any string of glyphs, e.g.
    thresholding with `--dither=bayer`) runs across the cell grid
    first — only the glyph channel is dithered; emitted colors stay exact.
 6. **Edges**: a 3×3 blur denoises luma, Scharr runs at *full resolution*,
-   and each cell takes the **90th-percentile** gradient magnitude (robust to lone
-   hot pixels) plus a 4-way direction. Cells above the threshold get a
-   directional eighth-block glyph — `▏▎▍▌▋▊▉█` vertical, `▁▂▃▄▅▆▇█` horizontal,
-   fixed-stroke `╱` `╲` diagonals — with fill level scaled by edge strength.
-   Percentile pooling matters because edges are thin: averaging dilutes them,
-   but a raw per-pixel max lets noise through.
+   and each cell takes the **90th-percentile** gradient magnitude plus a 4-way
+   direction. A cell fires when its percentile magnitude clears the threshold
+   and enough pixels agree: at least 10% of the cell, capped at an absolute
+   4-pixel floor so a thin edge crossing a large cell still fires while lone
+   hot pixels don't. Cells above the threshold get a directional eighth-block
+   glyph — `▏▎▍▌▋▊▉█` vertical, `▁▂▃▄▅▆▇█` horizontal, fixed-stroke `╱` `╲`
+   diagonals — with fill level scaled by edge strength. Percentile pooling
+   matters because edges are thin: averaging dilutes them, but a raw per-pixel
+   max lets noise through.
 7. **Emit**: ANSI SGR sequences are diff-tracked — a color code is only
    written when it changes — so output size scales with color transitions,
    not cell count.
@@ -309,6 +312,8 @@ that *proves* color fidelity — small enough to audit, embed, or vendor.
   SGR colors stay bit-identical; out-of-range `--sharpen` values are rejected
 - 4-way edge orientation: synthetic diagonal fixtures verify `╱`/`╲` are
   classified by gradient angle with no cross-talk
+- edge sensitivity at the default threshold: photo-fraction fixtures must
+  still produce directional edge glyphs (guards the percentile agreement gate)
 - **color accuracy**: `test/check_colors.py` re-implements the cell geometry
   and rounding in Python, parses the emitted ANSI stream, and asserts every
   cell matches the source image's box average (currently exact, delta 0).
