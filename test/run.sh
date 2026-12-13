@@ -1,0 +1,163 @@
+#!/bin/sh
+# Smoke tests for asciiify. Requires ffmpeg to generate test images
+# (skipped gracefully if absent); color-accuracy check needs python3+PIL.
+set -eu
+cd "$(dirname "$0")/.."
+BIN="${BIN:-./asciiify}"
+GEN=test/gen
+OUT=test/out
+mkdir -p "$GEN" "$OUT"
+
+fail() { echo "FAIL: $1" >&2; exit 1; }
+pass() { echo "ok: $1"; }
+
+[ -x "$BIN" ] || fail "binary missing (run make first)"
+
+# --- CLI behavior ---
+$BIN --help >/dev/null || fail "--help exit code"
+pass "--help"
+$BIN --version >/dev/null || fail "--version"
+pass "--version"
+$BIN nonexistent.png >/dev/null 2>&1 && fail "missing file should fail"
+pass "missing file rejected"
+$BIN >/dev/null 2>&1 && fail "no args should fail"
+pass "no-args rejected"
+$BIN -w -5 test/gen/testsrc.png >/dev/null 2>&1 && fail "negative cols should fail"
+pass "negative cols rejected"
+$BIN -m bogus test/gen/testsrc.png >/dev/null 2>&1 && fail "bad mode should fail"
+pass "bad mode rejected"
+
+if command -v ffmpeg >/dev/null 2>&1; then
+    [ -f "$GEN/testsrc.png" ] || ffmpeg -v error -f lavfi -i "testsrc2=size=640x480:rate=1" -frames:v 1 "$GEN/testsrc.png" -y
+    [ -f "$GEN/bars.png" ] || ffmpeg -v error -f lavfi -i "smptebars=size=640x480" -frames:v 1 "$GEN/bars.png" -y
+    [ -f "$GEN/mandelbrot.png" ] || ffmpeg -v error -f lavfi -i "mandelbrot=size=960x640" -frames:v 1 "$GEN/mandelbrot.png" -y
+fi
+
+if [ -f "$GEN/testsrc.png" ]; then
+    IMG="$GEN/testsrc.png"
+
+    # grid geometry: 640x480, 80 cols, aspect 2 -> 30 rows
+    ROWS=$($BIN -w 80 "$IMG" | wc -l)
+    [ "$ROWS" -eq 30 ] || fail "expected 30 rows, got $ROWS"
+    pass "grid geometry (80 cols -> 30 rows)"
+
+    # truecolor emits SGR sequences (ESC built portably: dash lacks $'...')
+    ESC=$(printf '\033')
+    $BIN -w 40 "$IMG" | grep -q "${ESC}\[38;2;" || fail "no truecolor SGR found"
+    pass "truecolor SGR present"
+
+    # stdin pipe
+    cat "$GEN/bars.png" | $BIN -w 40 - >/dev/null || fail "stdin pipe failed"
+    pass "stdin pipe"
+
+    # all modes run
+    for m in truecolor bgfill 256 luma; do
+        $BIN -w 40 -m "$m" "$IMG" >/dev/null || fail "mode $m failed"
+    done
+    pass "all output modes"
+
+    # custom ramp + invert + edges off
+    $BIN -w 40 -r blocks -i -e 0 "$IMG" >/dev/null || fail "ramp/invert/edges flags failed"
+    pass "ramp/invert/edges flags"
+
+    # new ramps (dots = progressive braille)
+    $BIN -w 40 -r dots -e 0 "$IMG" >/dev/null || fail "dots ramp failed"
+    pass "dots ramp"
+
+    # v0.2 features: dithering, preprocessing, alpha bg, median extractor
+    $BIN -w 40 -d -e 0 "$IMG" >/dev/null || fail "--dither failed"
+    $BIN -w 40 -d -i -e 0 "$IMG" >/dev/null || fail "--dither --invert failed"
+    $BIN -w 40 --brightness 40 "$IMG" >/dev/null || fail "--brightness failed"
+    $BIN -w 40 --contrast 180 "$IMG" >/dev/null || fail "--contrast failed"
+    $BIN -w 40 --saturation 0 "$IMG" >/dev/null || fail "--saturation failed"
+    $BIN -w 40 --bg 255,255,255 "$IMG" >/dev/null || fail "--bg failed"
+    $BIN -w 40 --color-extractor median "$IMG" >/dev/null || fail "--color-extractor median failed"
+    $BIN -w 40 --color-extractor average "$IMG" >/dev/null || fail "--color-extractor average failed"
+    pass "v0.2 flags (dither/preprocess/bg/median)"
+
+    # dithering must actually change the glyph texture
+    $BIN -w 80 -m luma -e 0 "$IMG" > "$OUT/nodither.txt"
+    $BIN -w 80 -m luma -e 0 -d "$IMG" > "$OUT/dither.txt"
+    cmp -s "$OUT/nodither.txt" "$OUT/dither.txt" && fail "dither produced identical output"
+    pass "dither changes texture"
+
+    # v0.3: Bayer ordered dithering
+    $BIN -w 80 -m luma -e 0 --dither=bayer "$IMG" > "$OUT/bayer.txt" || fail "--dither=bayer failed"
+    cmp -s "$OUT/bayer.txt" "$OUT/dither.txt" && fail "bayer identical to fs"
+    $BIN -w 80 -m luma -e 0 --dither=fs "$IMG" | cmp -s - "$OUT/dither.txt" || fail "--dither=fs differs from -d"
+    $BIN --dither=nope "$IMG" >/dev/null 2>&1 && fail "bad dither method should fail"
+    pass "bayer dither (texture, fs equivalence, validation)"
+
+    # v0.3.1: blue-noise dither + bgfill interaction
+    $BIN -w 80 -m luma -e 0 --dither=blue "$IMG" > "$OUT/blue.txt" || fail "--dither=blue failed"
+    cmp -s "$OUT/blue.txt" "$OUT/bayer.txt" && fail "blue identical to bayer"
+    cmp -s "$OUT/blue.txt" "$OUT/dither.txt" && fail "blue identical to fs"
+    $BIN -w 60 --bg 30,30,40 "$IMG" > "$OUT/bg_plain.txt"
+    $BIN -w 60 --bg 30,30,40 --dither=blue "$IMG" | cmp -s - "$OUT/bg_plain.txt" && fail "dither should affect bgfill glyphs"
+    pass "blue-noise dither (distinct from fs/bayer, affects bgfill glyphs)"
+
+    # v0.3: --plain glyph stream equals ANSI-stripped truecolor output
+    $BIN -w 60 "$IMG" | awk '{gsub(/\033\[[0-9;]*m/,""); print}' > "$OUT/tc_glyphs.txt"
+    $BIN -w 60 --plain "$IMG" > "$OUT/plain60.txt"
+    cmp -s "$OUT/tc_glyphs.txt" "$OUT/plain60.txt" || fail "--plain glyphs differ from truecolor"
+    pass "plain glyph equivalence"
+
+    # v0.3: EXIF orientation + CIE76 quantizer (need python3 + PIL)
+    if command -v python3 >/dev/null 2>&1 && python3 -c "import PIL" >/dev/null 2>&1; then
+        BIN="$BIN" python3 test/test_exif.py >/dev/null || fail "EXIF orientation test"
+        pass "EXIF orientation"
+        BIN="$BIN" python3 test/test_quantize.py >/dev/null || fail "CIE76 quantizer test"
+        pass "CIE76 256 quantizer"
+    else
+        echo "skip: EXIF/quantizer tests (need python3 + PIL)"
+    fi
+
+    # preprocessing must change the output
+    $BIN -w 80 -m luma -e 0 "$IMG" > "$OUT/plain.txt"
+    $BIN -w 80 -m luma -e 0 --brightness 60 "$IMG" > "$OUT/bright.txt"
+    cmp -s "$OUT/plain.txt" "$OUT/bright.txt" && fail "--brightness had no effect"
+    pass "preprocessing changes output"
+
+    # invalid v0.2 arguments rejected
+    $BIN --brightness 500 "$IMG" >/dev/null 2>&1 && fail "--brightness 500 should fail"
+    $BIN --contrast 999 "$IMG" >/dev/null 2>&1 && fail "--contrast 999 should fail"
+    $BIN --bg 300,0,0 "$IMG" >/dev/null 2>&1 && fail "--bg out of range should fail"
+    $BIN --bg abc "$IMG" >/dev/null 2>&1 && fail "--bg malformed should fail"
+    $BIN --color-extractor bogus "$IMG" >/dev/null 2>&1 && fail "bad extractor should fail"
+    pass "v0.2 arg validation"
+
+    # v0.3 quick wins: --plain, --gamma, huge-image guard, bgfill ink
+    $BIN -w 40 --plain "$IMG" > "$OUT/plain_mode.txt" || fail "--plain failed"
+    grep -q "$ESC" "$OUT/plain_mode.txt" && fail "--plain emitted ANSI"
+    PLAIN_LINES=$(wc -l < "$OUT/plain_mode.txt")
+    [ "$PLAIN_LINES" -eq 15 ] || fail "--plain geometry changed ($PLAIN_LINES lines)"
+    pass "--plain (no ANSI, geometry intact)"
+
+    $BIN -w 80 -m luma -e 0 "$IMG" > "$OUT/nogamma.txt"
+    $BIN -w 80 -m luma -e 0 --gamma 2.2 "$IMG" > "$OUT/gamma.txt"
+    cmp -s "$OUT/nogamma.txt" "$OUT/gamma.txt" && fail "--gamma had no effect"
+    $BIN --gamma 0.1 "$IMG" >/dev/null 2>&1 && fail "--gamma 0.1 should fail"
+    $BIN --gamma 99 "$IMG" >/dev/null 2>&1 && fail "--gamma 99 should fail"
+    pass "--gamma (texture change + validation)"
+
+    $BIN -w 40 -m bgfill "$IMG" > "$OUT/bgfill.txt"
+    grep -q '38;2;230' "$OUT/bgfill.txt" && fail "bgfill still uses legacy gray ink"
+    grep -q '38;2;30;30;30' "$OUT/bgfill.txt" && fail "bgfill still uses legacy gray ink"
+    grep -q '38;2;255;255;255' "$OUT/bgfill.txt" || fail "bgfill white ink missing"
+    pass "bgfill WCAG ink"
+
+    # fixture: valid PNG header declaring 9000x9000 (81 MP, over the cap)
+    $BIN -w 10 test/fixtures/huge_ihdr.png >/dev/null 2>&1 && fail "huge image should be rejected"
+    pass "huge-image guard"
+
+    # color accuracy (needs python3 + PIL; skip if absent)
+    if command -v python3 >/dev/null 2>&1 && python3 -c "import PIL" >/dev/null 2>&1; then
+        python3 test/check_colors.py "$IMG" 100 --edges-off >/dev/null || fail "color accuracy check"
+        python3 test/check_colors.py "$GEN/mandelbrot.png" 120 >/dev/null || fail "color accuracy check (mandelbrot)"
+        pass "color accuracy (exact cell averages)"
+    else
+        echo "skip: color accuracy check (python3/PIL unavailable)"
+    fi
+fi
+
+echo "ALL TESTS PASSED"

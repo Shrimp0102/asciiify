@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test deps
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg python3-pil
+      - name: Build
+        run: make
+      - name: Test
+        run: make test
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test deps
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg python3-pil
+      - name: Build with ASan + UBSan
+        run: cc -O1 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -o asciiify asciiify.c -lm
+      - name: Test (sanitized)
+        run: sh test/run.sh
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+          UBSAN_OPTIONS: print_stacktrace=1

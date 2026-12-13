@@ -1,0 +1,1196 @@
+/*
+ * asciiify — render images as colored ASCII text in the terminal.
+ *
+ * Single-file C11. No dependencies beyond libc; image decoding via the
+ * vendored, public-domain stb_image.
+ *
+ * Pipeline
+ *   1. decode image to RGBA8 (stb_image)
+ *   2. optional preprocessing: alpha composite (--bg), contrast,
+ *      brightness, saturation — applied in place before sampling
+ *   3. split the image into a cols x rows cell grid (aspect-corrected:
+ *      terminal glyphs are ~2x taller than wide)
+ *   4. per cell: box-average (or median) the pixel colors — this is what
+ *      makes the color output faithful (the test suite verifies it is
+ *      bit-exact against the source averages; no nearest-neighbor loss)
+ *   5. per cell: Rec.709 luma of the averaged color picks a glyph from
+ *      the luminance ramp; optional dithering (Floyd-Steinberg or
+ *      Bayer) across cells improves tonal gradation in low-color modes
+ *   6. edges: 3x3 blur -> full-resolution Sobel -> per-cell max-pooled
+ *      gradient magnitude. Cells above the threshold get directional
+ *      block glyphs (vertical/horizontal eighths) scaled by edge
+ *      strength, so structure reads as concrete ink instead of mush.
+ *   7. emit ANSI SGR sequences with diff tracking (a color code is only
+ *      written when it changes) to keep output small.
+ *
+ * Build:  cc -O2 -std=c11 -o asciiify asciiify.c -lm
+ */
+
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
+#define STB_IMAGE_STATIC
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb_image.h"
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+
+#include <getopt.h>
+#include <math.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+#define VERSION "1.0.0"
+
+/* Refuse to decode images larger than this: stb allocates ~4 bytes per
+ * pixel (plus slack) and we allocate more buffers on top, so absurd
+ * dimensions (e.g. 16K x 16K) would otherwise OOM the machine. 64 MP
+ * covers every consumer camera/phone sensor. */
+#define MAX_PIXELS 64000000
+
+#define CLAMP(v) ((v) < 0 ? 0 : (v) > 255 ? 255 : (v))
+
+/* ------------------------------------------------------------------ */
+/* Ramps. Each is ordered dark -> light; index 0 is the darkest glyph. */
+/* ------------------------------------------------------------------ */
+
+static const char *RAMP_CLASSIC =
+    "$@B%8&WM#*oahkbdpqwmZO0QLCJUYXzcvunxrjft/\\|()1{}[]?-_+~<>i!lI;:,\"^`'. ";
+static const char *RAMP_SIMPLE = "@%#*+=-:. ";
+static const char *RAMP_BLOCKS = "\xe2\x96\x88\xe2\x96\x93\xe2\x96\x92"
+                                 "\xe2\x96\x91 "; /* █▓▒░ + space */
+/* Progressive braille fill: every glyph is a superset of the next
+ * (U+28FF .. U+2800), so density steps are monotonic. */
+static const char *RAMP_DOTS = "\xe2\xa3\xbf\xe2\xa3\xaf\xe2\xa3\x87"
+                               "\xe2\xa2\x83\xe2\xa0\xa3\xe2\xa0\x8b"
+                               "\xe2\xa0\x81\xe2\xa0\x80";
+
+/* Edge glyphs, weakest -> strongest.
+ * Vertical: left-anchored eighths U+258F..U+2588  (▏▎▍▌▊▉█)
+ * Horizontal: bottom-anchored eighths U+2581..U+2588 (▁▂▃▄▅▆▇█) */
+static const char *EDGE_V =
+    "\xe2\x96\x8f\xe2\x96\x8e\xe2\x96\x8d\xe2\x96\x8c"
+    "\xe2\x96\x8b\xe2\x96\x8a\xe2\x96\x89\xe2\x96\x88";
+static const char *EDGE_H =
+    "\xe2\x96\x81\xe2\x96\x82\xe2\x96\x83\xe2\x96\x84"
+    "\xe2\x96\x85\xe2\x96\x86\xe2\x96\x87\xe2\x96\x88";
+
+/* ------------------------------------------------------------------ */
+/* Options                                                             */
+/* ------------------------------------------------------------------ */
+
+enum { MODE_TRUECOLOR = 0, MODE_BGFILL, MODE_256, MODE_LUMA, MODE_PLAIN };
+enum { OPT_BRIGHTNESS = 256, OPT_CONTRAST, OPT_SATURATION, OPT_BG,
+       OPT_EXTRACTOR, OPT_PLAIN };
+
+typedef struct {
+    int cols;         /* output width in columns; 0 = auto (terminal) */
+    double aspect;    /* cell height : cell width ratio               */
+    int edge_thresh;  /* 0..255; 0 disables edge overlay              */
+    int mode;         /* MODE_*                                       */
+    const char *ramp; /* UTF-8 ramp string, dark -> light            */
+    int invert;       /* invert the luminance -> glyph mapping        */
+    int dither;      /* 0=off, 1=FS, 2=Bayer, 3=blue noise */
+    int brightness;   /* -100..100 added to every channel             */
+    int contrast;     /* percent around mid-gray; 100 = off           */
+    int saturation;   /* percent; 100 = off                           */
+    int extractor;    /* 0 = box average, 1 = median                  */
+    int bg_set;       /* composite alpha onto --bg color              */
+    int bg_r, bg_g, bg_b;
+    double gamma;     /* midtone curve for glyph mapping; 1.0 = off   */
+} Options;
+
+static void usage(FILE *out)
+{
+    fprintf(out,
+        "asciiify %s — render images as colored ASCII text\n"
+        "\n"
+        "Usage: asciiify [options] <image>\n"
+        "       asciiify [options] -        (read image from stdin)\n"
+        "\n"
+        "Options:\n"
+        "  -w, --cols N       output width in columns\n"
+        "                     (default: terminal width, or 100 if piped)\n"
+        "  -a, --aspect R     cell height:width ratio (default: 2.0)\n"
+        "  -e, --edges N      edge threshold 0-255, 0 disables\n"
+        "                     (default: 64)\n"
+        "  -m, --mode MODE    truecolor (default) | bgfill | 256 | luma\n"
+        "  -r, --ramp RAMP    glyph ramp, dark to light:\n"
+        "                     classic (default) | blocks | simple | dots |\n"
+        "                     <string>\n"
+        "  -d, --dither[=fs|bayer|blue]  dither glyphs: floyd-steinberg (default),\n"
+        "                                bayer ordered, or blue noise\n"
+        "  -i, --invert       invert luminance mapping\n"
+        "      --brightness N brightness offset -100..100 (default: 0)\n"
+        "      --contrast N   contrast percent 0..300 (default: 100)\n"
+        "      --saturation N saturation percent 0..300 (default: 100)\n"
+        "      --bg R,G,B     composite image alpha onto this color\n"
+        "                     (default: alpha ignored)\n"
+        "      --gamma N        midtone curve for glyph mapping\n"
+        "                     (0.2-5.0, default 1.0; >1 lifts shadows)\n"
+        "      --color-extractor E   average (default) | median\n"
+        "      --plain          plain text: glyphs only, no ANSI\n"
+        "  -h, --help         show this help\n"
+        "  -V, --version      show version\n",
+        VERSION);
+}
+
+/* ------------------------------------------------------------------ */
+/* UTF-8 helpers (ramps may contain multi-byte glyphs)                */
+/* ------------------------------------------------------------------ */
+
+static int utf8_count(const char *s)
+{
+    int n = 0;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        int l = (*p < 0xC0) ? 1 : (*p < 0xE0) ? 2 : (*p < 0xF0) ? 3 : 4;
+        p += l;
+        n++;
+    }
+    return n;
+}
+
+/* Return a pointer to the idx-th codepoint (0-based); *len gets its byte
+ * length. Out of range returns an empty string. */
+static const char *utf8_nth(const char *s, int idx, int *len)
+{
+    int i = 0;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        int l = (*p < 0xC0) ? 1 : (*p < 0xE0) ? 2 : (*p < 0xF0) ? 3 : 4;
+        if (i == idx) {
+            *len = l;
+            return (const char *)p;
+        }
+        p += l;
+        i++;
+    }
+    *len = 0;
+    return (const char *)p;
+}
+
+/* ------------------------------------------------------------------ */
+/* Image helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+/* 3x3 blur [1,2,1;2,4,2;1,2,1]/16 — denoises luma before Sobel so edge
+ * detection fires on structure, not sensor noise. Borders are clamped. */
+static void blur3x3(const unsigned char *src, unsigned char *dst, int w, int h)
+{
+    for (int y = 0; y < h; y++) {
+        int ym = y > 0 ? y - 1 : 0;
+        int yp = y < h - 1 ? y + 1 : h - 1;
+        for (int x = 0; x < w; x++) {
+            int xm = x > 0 ? x - 1 : 0;
+            int xp = x < w - 1 ? x + 1 : w - 1;
+            unsigned s =
+                src[(size_t)ym * w + xm] + 2u * src[(size_t)ym * w + x] +
+                src[(size_t)ym * w + xp] +
+                2u * src[(size_t)y * w + xm] + 4u * src[(size_t)y * w + x] +
+                2u * src[(size_t)y * w + xp] +
+                src[(size_t)yp * w + xm] + 2u * src[(size_t)yp * w + x] +
+                src[(size_t)yp * w + xp];
+            dst[(size_t)y * w + x] = (unsigned char)(s >> 4);
+        }
+    }
+}
+
+static inline int sobel_gx(const unsigned char *b, int w, int h, int x, int y)
+{
+    int xm = x > 0 ? x - 1 : 0, xp = x < w - 1 ? x + 1 : w - 1;
+    int ym = y > 0 ? y - 1 : 0, yp = y < h - 1 ? y + 1 : h - 1;
+    const unsigned char *r0 = b + (size_t)ym * w, *r1 = b + (size_t)y * w,
+                      *r2 = b + (size_t)yp * w;
+    return (r0[xp] + 2 * r1[xp] + r2[xp]) - (r0[xm] + 2 * r1[xm] + r2[xm]);
+}
+
+static inline int sobel_gy(const unsigned char *b, int w, int h, int x, int y)
+{
+    int xm = x > 0 ? x - 1 : 0, xp = x < w - 1 ? x + 1 : w - 1;
+    int ym = y > 0 ? y - 1 : 0, yp = y < h - 1 ? y + 1 : h - 1;
+    const unsigned char *r0 = b + (size_t)ym * w, *r2 = b + (size_t)yp * w;
+    return (r2[xm] + 2 * r2[x] + r2[xp]) - (r0[xm] + 2 * r0[x] + r0[xp]);
+}
+
+/* ------------------------------------------------------------------ */
+/* Color helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+/* sRGB channel (0..255) -> linear light (IEC 61966-2-1) */
+static double srgb_lin(int v)
+{
+    double s = v / 255.0;
+    return s <= 0.04045 ? s / 12.92 : pow((s + 0.055) / 1.055, 2.4);
+}
+
+/* bgfill ink: white or black, whichever maximizes the WCAG 2.x
+ * contrast ratio against the cell color. The two ratios
+ * (L+0.05)/0.05 and 1.05/(L+0.05) cross at relative luminance
+ * L = 0.179 — the old fixed 128 threshold mis-inked saturated
+ * midtones; this never does. */
+static int bgfill_ink(int r, int g, int b)
+{
+    double L = 0.2126 * srgb_lin(r) + 0.7152 * srgb_lin(g) +
+               0.0722 * srgb_lin(b);
+    double rw = 1.05 / (L + 0.05); /* contrast against white ink */
+    double rb = (L + 0.05) / 0.05; /* contrast against black ink */
+    return rw >= rb ? 255 : 0;
+}
+
+/* 8x8 Bayer matrix (values 0..63) for ordered dithering. */
+static const unsigned char BAYER8[8][8] = {
+    { 0, 32,  8, 40,  2, 34, 10, 42 },
+    {48, 16, 56, 24, 50, 18, 58, 26 },
+    {12, 44,  4, 36, 14, 46,  6, 38 },
+    {60, 28, 52, 20, 62, 30, 54, 22 },
+    { 3, 35, 11, 43,  1, 33,  9, 41 },
+    {51, 19, 59, 27, 49, 17, 57, 25 },
+    {15, 47,  7, 39, 13, 45,  5, 37 },
+    {63, 31, 55, 23, 61, 29, 53, 21 }
+};
+
+/* Best-candidate 8x8 blue-noise threshold matrix (values 0..63):
+ * generated offline by minimizing low-frequency DFT energy (permutation
+ * + incremental hill-climb; ~850x less low-frequency energy than Bayer),
+ * so ordered dithering with it avoids Bayer's regular screen-door look
+ * and reads as organic grain. */
+static const unsigned char BLUE8[8][8] = {
+    { 31, 45, 30, 61, 22, 43, 24,  7 },
+    { 42, 14, 53, 20, 47, 34, 36, 25 },
+    { 62,  4, 35,  1, 19,  3, 54, 21 },
+    { 38, 27, 49, 59, 60, 51, 32, 10 },
+    { 11, 56, 16,  9, 15,  5, 33, 41 },
+    { 46, 13, 28, 26, 63, 18, 57, 37 },
+    { 23, 52, 44, 55, 17, 48, 12,  0 },
+    { 50,  8,  6, 29,  2, 40, 39, 58 }
+};
+
+/* sRGB -> CIELAB (D65 white), per IEC 61966-2-1 / CIE 15. */
+static void rgb_to_lab(int r, int g, int b, double out[3])
+{
+    double R = srgb_lin(r), G = srgb_lin(g), B = srgb_lin(b);
+    double X = 0.4124564 * R + 0.3575761 * G + 0.1804375 * B;
+    double Y = 0.2126729 * R + 0.7151522 * G + 0.0721750 * B;
+    double Z = 0.0193339 * R + 0.1191920 * G + 0.9503041 * B;
+    const double Xn = 0.95047, Yn = 1.00000, Zn = 1.08883;
+    const double e = 216.0 / 24389.0; /* (6/29)^3 */
+    const double k = 24389.0 / 27.0;  /* (29/3)^3 */
+    double xr = X / Xn, yr = Y / Yn, zr = Z / Zn;
+    double fx = xr > e ? cbrt(xr) : (k * xr + 16.0) / 116.0;
+    double fy = yr > e ? cbrt(yr) : (k * yr + 16.0) / 116.0;
+    double fz = zr > e ? cbrt(zr) : (k * zr + 16.0) / 116.0;
+    out[0] = 116.0 * fy - 16.0;
+    out[1] = 500.0 * (fx - fy);
+    out[2] = 200.0 * (fy - fz);
+}
+
+/* Nearest xterm-256 color: 6x6x6 cube (16..231) or grayscale ramp
+ * (232..255), chosen by CIELAB delta-E (CIE76). Perceptually uniform,
+ * unlike RGB euclidean distance which over-weights bright channels and
+ * mis-picks saturated hues. Palette Lab values are computed once. */
+static int xterm256_quantize(int r, int g, int b)
+{
+    static double pal_lab[256][3];
+    static int pal_ready = 0;
+    if (!pal_ready) {
+        static const int levels[6] = { 0, 95, 135, 175, 215, 255 };
+        int idx = 16;
+        for (int ri = 0; ri < 6; ri++)
+            for (int gi = 0; gi < 6; gi++)
+                for (int bi = 0; bi < 6; bi++, idx++)
+                    rgb_to_lab(levels[ri], levels[gi], levels[bi],
+                               pal_lab[idx]);
+        for (int i = 0; i < 24; i++) {
+            int v = 8 + 10 * i;
+            rgb_to_lab(v, v, v, pal_lab[232 + i]);
+        }
+        pal_ready = 1;
+    }
+    double cl[3];
+    rgb_to_lab(r, g, b, cl);
+    int best = 16;
+    double bestd = 1e30;
+    for (int i = 16; i <= 255; i++) {
+        double dL = cl[0] - pal_lab[i][0];
+        double da = cl[1] - pal_lab[i][1];
+        double db = cl[2] - pal_lab[i][2];
+        double d = dL * dL + da * da + db * db;
+        if (d < bestd) {
+            bestd = d;
+            best = i;
+        }
+    }
+    return best;
+}
+
+/* Lower median of a 256-bin histogram: the first value whose cumulative
+ * count exceeds half the samples. */
+static int hist_median(const int *hist, int half)
+{
+    int acc = 0;
+    for (int v = 0; v < 256; v++) {
+        acc += hist[v];
+        if (acc > half)
+            return v;
+    }
+    return 255;
+}
+
+/* ------------------------------------------------------------------ */
+/* JPEG EXIF orientation (minimal, self-contained)                    */
+/* ------------------------------------------------------------------ */
+
+static int tiff_u16(const unsigned char *p, int be)
+{
+    return be ? (p[0] << 8) | p[1] : (p[1] << 8) | p[0];
+}
+
+static uint32_t tiff_u32(const unsigned char *p, int be)
+{
+    if (be)
+        return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+               ((uint32_t)p[2] << 8) | p[3];
+    return ((uint32_t)p[3] << 24) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[1] << 8) | p[0];
+}
+
+/* Scan JPEG markers for an APP1/Exif segment and return the IFD0
+ * Orientation tag (1-8), or 0 if absent/unparsable. Only IFD0 is read;
+ * every access is bounds-checked against the buffer. */
+static int jpeg_exif_orientation(const unsigned char *buf, size_t len)
+{
+    if (len < 4 || buf[0] != 0xFF || buf[1] != 0xD8)
+        return 0;
+    size_t p = 2;
+    while (p + 4 <= len) {
+        if (buf[p] != 0xFF)
+            return 0; /* lost marker sync */
+        unsigned char marker = buf[p + 1];
+        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8)) {
+            p += 2; /* standalone marker, no length field */
+            continue;
+        }
+        if (marker == 0xDA || marker == 0xD9)
+            return 0; /* SOS/EOD: metadata is done */
+        size_t seglen = ((size_t)buf[p + 2] << 8) | buf[p + 3];
+        if (seglen < 2 || p + 2 + seglen > len)
+            return 0;
+        if (marker == 0xE1 && seglen >= 10 &&
+            !memcmp(buf + p + 4, "Exif\0\0", 6)) {
+            const unsigned char *tiff = buf + p + 10;
+            size_t tlen = seglen - 8; /* payload minus "Exif\0\0" */
+            int be;
+            if (tlen < 8)
+                return 0;
+            if (tiff[0] == 'I' && tiff[1] == 'I')
+                be = 0;
+            else if (tiff[0] == 'M' && tiff[1] == 'M')
+                be = 1;
+            else
+                return 0;
+            if (tiff_u16(tiff + 2, be) != 42)
+                return 0; /* not a TIFF header */
+            uint32_t ifd = tiff_u32(tiff + 4, be);
+            if (ifd + 2 > tlen)
+                return 0;
+            unsigned n = tiff_u16(tiff + ifd, be);
+            for (unsigned e = 0; e < n; e++) {
+                size_t base = ifd + 2 + (size_t)e * 12;
+                if (base + 12 > tlen)
+                    break;
+                if (tiff_u16(tiff + base, be) == 0x0112) {
+                    /* Orientation is type 3 (SHORT): value stored inline
+                     * in the first 2 bytes of the 4-byte field. */
+                    if (tiff_u16(tiff + base + 2, be) != 3)
+                        return 0;
+                    int o = tiff_u16(tiff + base + 8, be);
+                    return (o >= 1 && o <= 8) ? o : 0;
+                }
+            }
+            return 0;
+        }
+        p += 2 + seglen;
+    }
+    return 0;
+}
+
+/* Apply an EXIF orientation (2-8) to a w*h RGBA buffer: frees src and
+ * updates the width/height pointers. Returns NULL on allocation failure. */
+static unsigned char *apply_exif_orientation(unsigned char *src, int *pw,
+                                             int *ph, int o)
+{
+    int w = *pw, h = *ph;
+    int swap = o >= 5; /* orientations 5-8 transpose the dimensions */
+    int nw = swap ? h : w, nh = swap ? w : h;
+    unsigned char *dst = malloc((size_t)nw * (size_t)nh * 4);
+    if (!dst)
+        return NULL;
+    for (int y = 0; y < nh; y++) {
+        for (int x = 0; x < nw; x++) {
+            int sx, sy;
+            switch (o) {
+            case 2: sx = w - 1 - x; sy = y; break;          /* flip H */
+            case 3: sx = w - 1 - x; sy = h - 1 - y; break;  /* rot 180 */
+            case 4: sx = x; sy = h - 1 - y; break;          /* flip V */
+            case 5: sx = y; sy = x; break;                  /* transpose */
+            case 6: sx = y; sy = h - 1 - x; break;          /* rot 90 CW */
+            case 7: sx = h - 1 - y; sy = w - 1 - x; break;  /* transverse */
+            case 8: sx = w - 1 - y; sy = x; break;          /* rot 270 CW */
+            default: sx = x; sy = y; break;
+            }
+            size_t from = ((size_t)sy * w + sx) * 4;
+            size_t to = ((size_t)y * nw + x) * 4;
+            dst[to] = src[from];
+            dst[to + 1] = src[from + 1];
+            dst[to + 2] = src[from + 2];
+            dst[to + 3] = src[from + 3];
+        }
+    }
+    free(src);
+    *pw = nw;
+    *ph = nh;
+    return dst;
+}
+
+/* ------------------------------------------------------------------ */
+/* Output buffer helpers (hand-rolled: no printf in the hot loop)     */
+/* ------------------------------------------------------------------ */
+
+static int ap_str(char *b, const char *s)
+{
+    size_t l = strlen(s);
+    memcpy(b, s, l);
+    return (int)l;
+}
+
+static int ap_u(char *b, unsigned v)
+{
+    char t[12];
+    int n = 0;
+    do {
+        t[n++] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v);
+    for (int i = 0; i < n; i++)
+        b[i] = t[n - 1 - i];
+    return n;
+}
+
+/* ------------------------------------------------------------------ */
+/* stdin slurp (for `ffmpeg ... | asciiify -`)                        */
+/* ------------------------------------------------------------------ */
+
+static unsigned char *slurp_stdin(size_t *len_out)
+{
+    size_t cap = 1u << 20, len = 0;
+    unsigned char *buf = malloc(cap);
+    if (!buf)
+        return NULL;
+    for (;;) {
+        if (len == cap) {
+            unsigned char *nb = realloc(buf, cap * 2);
+            if (!nb) {
+                free(buf);
+                return NULL;
+            }
+            buf = nb;
+            cap *= 2;
+        }
+        size_t r = fread(buf + len, 1, cap - len, stdin);
+        if (r == 0)
+            break;
+        len += r;
+    }
+    *len_out = len;
+    return buf;
+}
+
+static int term_cols(void)
+{
+    struct winsize ws;
+    if (isatty(STDOUT_FILENO) && ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 &&
+        ws.ws_col > 0)
+        return ws.ws_col;
+    return 100;
+}
+
+/* ------------------------------------------------------------------ */
+/* Main                                                                */
+/* ------------------------------------------------------------------ */
+
+int main(int argc, char **argv)
+{
+    Options opt = {
+        .cols = 0, .aspect = 2.0, .edge_thresh = 64, .mode = MODE_TRUECOLOR,
+        .ramp = NULL, .invert = 0, .dither = 0, .brightness = 0,
+        .contrast = 100, .saturation = 100, .extractor = 0, .bg_set = 0,
+        .bg_r = 0, .bg_g = 0, .bg_b = 0, .gamma = 1.0
+    };
+    const char *imgpath = NULL;
+
+    static struct option long_opts[] = {
+        { "cols", required_argument, 0, 'w' },
+        { "aspect", required_argument, 0, 'a' },
+        { "edges", required_argument, 0, 'e' },
+        { "mode", required_argument, 0, 'm' },
+        { "ramp", required_argument, 0, 'r' },
+        { "invert", no_argument, 0, 'i' },
+        { "dither", optional_argument, 0, 'd' },
+        { "brightness", required_argument, 0, OPT_BRIGHTNESS },
+        { "contrast", required_argument, 0, OPT_CONTRAST },
+        { "saturation", required_argument, 0, OPT_SATURATION },
+        { "bg", required_argument, 0, OPT_BG },
+        { "color-extractor", required_argument, 0, OPT_EXTRACTOR },
+        { "gamma", required_argument, 0, 'Y' },
+        { "plain", no_argument, 0, OPT_PLAIN },
+        { "help", no_argument, 0, 'h' },
+        { "version", no_argument, 0, 'V' },
+        { 0, 0, 0, 0 }
+    };
+
+    int c;
+    while ((c = getopt_long(argc, argv, "w:a:e:m:r:Y:d::idhV", long_opts, NULL)) != -1) {
+        switch (c) {
+        case 'w':
+            opt.cols = atoi(optarg);
+            if (opt.cols < 0) {
+                fprintf(stderr, "asciiify: --cols must be >= 0\n");
+                return 1;
+            }
+            break;
+        case 'a':
+            opt.aspect = atof(optarg);
+            if (!(opt.aspect > 0)) {
+                fprintf(stderr, "asciiify: --aspect must be > 0\n");
+                return 1;
+            }
+            break;
+        case 'e':
+            opt.edge_thresh = atoi(optarg);
+            if (opt.edge_thresh < 0 || opt.edge_thresh > 255) {
+                fprintf(stderr, "asciiify: --edges must be 0-255\n");
+                return 1;
+            }
+            break;
+        case 'm':
+            if (!strcmp(optarg, "truecolor"))
+                opt.mode = MODE_TRUECOLOR;
+            else if (!strcmp(optarg, "bgfill"))
+                opt.mode = MODE_BGFILL;
+            else if (!strcmp(optarg, "256"))
+                opt.mode = MODE_256;
+            else if (!strcmp(optarg, "luma"))
+                opt.mode = MODE_LUMA;
+            else {
+                fprintf(stderr,
+                        "asciiify: unknown mode '%s' (truecolor|bgfill|256|luma)\n",
+                        optarg);
+                return 1;
+            }
+            break;
+        case 'r':
+            if (!strcmp(optarg, "classic"))
+                opt.ramp = RAMP_CLASSIC;
+            else if (!strcmp(optarg, "blocks"))
+                opt.ramp = RAMP_BLOCKS;
+            else if (!strcmp(optarg, "simple"))
+                opt.ramp = RAMP_SIMPLE;
+            else if (!strcmp(optarg, "dots"))
+                opt.ramp = RAMP_DOTS;
+            else if (*optarg)
+                opt.ramp = optarg;
+            else {
+                fprintf(stderr, "asciiify: empty ramp\n");
+                return 1;
+            }
+            break;
+        case 'i':
+            opt.invert = 1;
+            break;
+        case 'd':
+            if (!optarg || !strcmp(optarg, "fs"))
+                opt.dither = 1;
+            else if (!strcmp(optarg, "bayer"))
+                opt.dither = 2;
+            else if (!strcmp(optarg, "blue"))
+                opt.dither = 3;
+            else {
+                fprintf(stderr, "asciiify: unknown dither '%s' (fs|bayer|blue)\n",
+                        optarg);
+                return 1;
+            }
+            break;
+        case OPT_BRIGHTNESS:
+            opt.brightness = atoi(optarg);
+            if (opt.brightness < -100 || opt.brightness > 100) {
+                fprintf(stderr, "asciiify: --brightness must be -100..100\n");
+                return 1;
+            }
+            break;
+        case OPT_CONTRAST:
+            opt.contrast = atoi(optarg);
+            if (opt.contrast < 0 || opt.contrast > 300) {
+                fprintf(stderr, "asciiify: --contrast must be 0..300\n");
+                return 1;
+            }
+            break;
+        case OPT_SATURATION:
+            opt.saturation = atoi(optarg);
+            if (opt.saturation < 0 || opt.saturation > 300) {
+                fprintf(stderr, "asciiify: --saturation must be 0..300\n");
+                return 1;
+            }
+            break;
+        case OPT_BG: {
+            int r, g, b;
+            if (sscanf(optarg, "%d,%d,%d", &r, &g, &b) != 3 || r < 0 ||
+                r > 255 || g < 0 || g > 255 || b < 0 || b > 255) {
+                fprintf(stderr, "asciiify: --bg needs R,G,B each 0-255\n");
+                return 1;
+            }
+            opt.bg_set = 1;
+            opt.bg_r = r;
+            opt.bg_g = g;
+            opt.bg_b = b;
+            break;
+        }
+        case OPT_EXTRACTOR:
+            if (!strcmp(optarg, "average"))
+                opt.extractor = 0;
+            else if (!strcmp(optarg, "median"))
+                opt.extractor = 1;
+            else {
+                fprintf(stderr,
+                        "asciiify: unknown extractor '%s' (average|median)\n",
+                        optarg);
+                return 1;
+            }
+            break;
+        case 'Y':
+            opt.gamma = atof(optarg);
+            if (!(opt.gamma >= 0.2 && opt.gamma <= 5.0)) {
+                fprintf(stderr, "asciiify: --gamma must be 0.2-5.0\n");
+                return 1;
+            }
+            break;
+        case OPT_PLAIN:
+            opt.mode = MODE_PLAIN;
+            break;
+        case 'h':
+            usage(stdout);
+            return 0;
+        case 'V':
+            printf("asciiify %s\n", VERSION);
+            return 0;
+        default:
+            usage(stderr);
+            return 1;
+        }
+    }
+
+    if (optind < argc)
+        imgpath = argv[optind++];
+    if (optind != argc || !imgpath) {
+        fprintf(stderr, "asciiify: one image argument required\n");
+        usage(stderr);
+        return 1;
+    }
+
+    /* ---- load image ----
+     * Everything is read into memory first: the pixel-count guard below
+     * needs the raw bytes before stb can allocate anything. */
+    unsigned char *rgba = NULL;
+    unsigned char *membuf = NULL;
+    size_t memlen = 0;
+    int w = 0, h = 0, comp = 0;
+    if (!strcmp(imgpath, "-")) {
+        membuf = slurp_stdin(&memlen);
+        if (!membuf || memlen == 0) {
+            fprintf(stderr, "asciiify: nothing readable on stdin\n");
+            return 1;
+        }
+        if (memlen > (size_t)INT_MAX) {
+            fprintf(stderr, "asciiify: stdin image too large\n");
+            return 1;
+        }
+    } else {
+        FILE *f = fopen(imgpath, "rb");
+        if (!f) {
+            fprintf(stderr, "asciiify: cannot open '%s'\n", imgpath);
+            return 1;
+        }
+        if (fseek(f, 0, SEEK_END) != 0) {
+            fclose(f);
+            fprintf(stderr, "asciiify: cannot seek '%s'\n", imgpath);
+            return 1;
+        }
+        long fsz = ftell(f);
+        if (fsz <= 0 || fsz > 1073741824L) { /* 1 GiB cap */
+            fclose(f);
+            fprintf(stderr, "asciiify: '%s' is empty or over 1 GiB\n", imgpath);
+            return 1;
+        }
+        rewind(f);
+        membuf = malloc((size_t)fsz);
+        if (!membuf || fread(membuf, 1, (size_t)fsz, f) != (size_t)fsz) {
+            free(membuf);
+            fclose(f);
+            fprintf(stderr, "asciiify: cannot read '%s'\n", imgpath);
+            return 1;
+        }
+        fclose(f);
+        memlen = (size_t)fsz;
+    }
+    /* Pixel-count guard: stb allocates ~4 bytes per pixel (plus slack)
+     * and we allocate more buffers on top, so absurd dimensions
+     * (e.g. 16K x 16K) would otherwise OOM the machine. */
+    {
+        int iw = 0, ih = 0, ic = 0;
+        if (stbi_info_from_memory(membuf, (int)memlen, &iw, &ih, &ic) &&
+            (double)iw * (double)ih > (double)MAX_PIXELS) {
+            fprintf(stderr,
+                    "asciiify: image too large: %d x %d (~%.0f MP, max %d MP)\n",
+                    iw, ih, (double)iw * ih / 1e6, MAX_PIXELS / 1000000);
+            free(membuf);
+            return 1;
+        }
+    }
+    int is_jpeg = memlen >= 2 && membuf[0] == 0xFF && membuf[1] == 0xD8;
+    int orient = is_jpeg ? jpeg_exif_orientation(membuf, memlen) : 0;
+    rgba = stbi_load_from_memory(membuf, (int)memlen, &w, &h, &comp, 4);
+    if (!rgba || w <= 0 || h <= 0) {
+        fprintf(stderr, "asciiify: cannot load '%s': %s\n", imgpath,
+                stbi_failure_reason());
+        free(membuf);
+        return 1;
+    }
+    free(membuf);
+    /* JPEGs from phones/cameras store pixels rotated/flipped relative to
+     * the scene and record the fix in an EXIF orientation tag; apply it
+     * so photos render upright (PNG/GIF carry no EXIF orientation). */
+    if (orient >= 2 && orient <= 8) {
+        unsigned char *rot = apply_exif_orientation(rgba, &w, &h, orient);
+        if (!rot) {
+            fprintf(stderr, "asciiify: out of memory\n");
+            stbi_image_free(rgba);
+            return 1;
+        }
+        rgba = rot;
+    }
+
+    size_t npix = (size_t)w * (size_t)h;
+
+    /* ---- preprocessing: alpha composite, then contrast/brightness/
+     * saturation (in that order), clamped to 0..255 ---- */
+    if (opt.bg_set || opt.brightness != 0 || opt.contrast != 100 ||
+        opt.saturation != 100) {
+        for (size_t i = 0; i < npix; i++) {
+            unsigned char *p = rgba + 4 * i;
+            if (opt.bg_set && p[3] != 255) {
+                int a = p[3], ia = 255 - a;
+                p[0] = (unsigned char)((p[0] * a + opt.bg_r * ia + 127) / 255);
+                p[1] = (unsigned char)((p[1] * a + opt.bg_g * ia + 127) / 255);
+                p[2] = (unsigned char)((p[2] * a + opt.bg_b * ia + 127) / 255);
+            }
+            int r = p[0], g = p[1], b = p[2];
+            if (opt.contrast != 100) {
+                r = (r - 128) * opt.contrast / 100 + 128;
+                g = (g - 128) * opt.contrast / 100 + 128;
+                b = (b - 128) * opt.contrast / 100 + 128;
+            }
+            if (opt.brightness != 0) {
+                r += opt.brightness;
+                g += opt.brightness;
+                b += opt.brightness;
+            }
+            if (opt.saturation != 100) {
+                int l = (2126 * r + 7152 * g + 722 * b) / 10000;
+                r = l + (r - l) * opt.saturation / 100;
+                g = l + (g - l) * opt.saturation / 100;
+                b = l + (b - l) * opt.saturation / 100;
+            }
+            p[0] = (unsigned char)CLAMP(r);
+            p[1] = (unsigned char)CLAMP(g);
+            p[2] = (unsigned char)CLAMP(b);
+            p[3] = 255;
+        }
+    }
+
+    /* ---- grid geometry ---- */
+    int cols = opt.cols > 0 ? opt.cols : term_cols();
+    int rows = (int)((double)cols * (double)h / (double)w / opt.aspect + 0.5);
+    if (rows < 1)
+        rows = 1;
+
+    const char *ramp = opt.ramp ? opt.ramp : RAMP_CLASSIC;
+    int ramp_len = utf8_count(ramp);
+    if (ramp_len < 2) {
+        fprintf(stderr, "asciiify: ramp needs at least 2 glyphs\n");
+        return 1;
+    }
+
+    /* ---- per-cell color extraction (the fidelity guarantee) ---- */
+    size_t ncell = (size_t)rows * (size_t)cols;
+    int *cell_r = malloc(ncell * sizeof(int));
+    int *cell_g = malloc(ncell * sizeof(int));
+    int *cell_b = malloc(ncell * sizeof(int));
+    int *cell_l = malloc(ncell * sizeof(int));
+    int (*hist)[256] = NULL;
+    if (!cell_r || !cell_g || !cell_b || !cell_l ||
+        (opt.extractor == 1 && !(hist = malloc(3 * sizeof *hist)))) {
+        fprintf(stderr, "asciiify: out of memory\n");
+        return 1;
+    }
+
+    for (int cy = 0; cy < rows; cy++) {
+        int py0 = (int)((long long)cy * h / rows);
+        int py1 = (int)((long long)(cy + 1) * h / rows);
+        if (py1 <= py0)
+            py1 = py0 + 1;
+        if (py1 > h) {
+            py0 = h - 1;
+            py1 = h;
+        }
+        for (int cx = 0; cx < cols; cx++) {
+            int px0 = (int)((long long)cx * w / cols);
+            int px1 = (int)((long long)(cx + 1) * w / cols);
+            if (px1 <= px0)
+                px1 = px0 + 1;
+            if (px1 > w) {
+                px0 = w - 1;
+                px1 = w;
+            }
+            size_t ci = (size_t)cy * cols + cx;
+            int ar, ag, ab;
+            if (hist) {
+                /* median: one histogram pass per channel */
+                memset(hist, 0, 3 * 256 * sizeof(int));
+                for (int y = py0; y < py1; y++) {
+                    const unsigned char *rp = rgba + (size_t)y * w * 4;
+                    for (int x = px0; x < px1; x++) {
+                        hist[0][rp[4 * x]]++;
+                        hist[1][rp[4 * x + 1]]++;
+                        hist[2][rp[4 * x + 2]]++;
+                    }
+                }
+                int cnt = (px1 - px0) * (py1 - py0);
+                int half = cnt / 2;
+                ar = hist_median(hist[0], half);
+                ag = hist_median(hist[1], half);
+                ab = hist_median(hist[2], half);
+            } else {
+                /* box average (default; verified bit-exact by tests) */
+                unsigned long sr = 0, sg = 0, sb = 0;
+                for (int y = py0; y < py1; y++) {
+                    const unsigned char *rp = rgba + (size_t)y * w * 4;
+                    for (int x = px0; x < px1; x++) {
+                        sr += rp[4 * x];
+                        sg += rp[4 * x + 1];
+                        sb += rp[4 * x + 2];
+                    }
+                }
+                unsigned long cnt =
+                    (unsigned long)(px1 - px0) * (unsigned long)(py1 - py0);
+                ar = (int)((sr + cnt / 2) / cnt);
+                ag = (int)((sg + cnt / 2) / cnt);
+                ab = (int)((sb + cnt / 2) / cnt);
+            }
+            cell_r[ci] = ar;
+            cell_g[ci] = ag;
+            cell_b[ci] = ab;
+            cell_l[ci] = (2126 * ar + 7152 * ag + 722 * ab) / 10000;
+        }
+    }
+
+    /* ---- optional dithering on the cell luma grid: Floyd-Steinberg
+     * error diffusion or Bayer ordered thresholding. Only the glyph
+     * channel is dithered; emitted colors stay the exact cell averages,
+     * so the fidelity guarantee is untouched. ---- */
+    double *dl = NULL;
+    if (opt.dither) {
+        dl = malloc(ncell * sizeof(double));
+        if (!dl) {
+            fprintf(stderr, "asciiify: out of memory\n");
+            return 1;
+        }
+        for (size_t i = 0; i < ncell; i++) {
+            double l = cell_l[i];
+            if (opt.gamma != 1.0)
+                l = 255.0 * pow(l / 255.0, 1.0 / opt.gamma);
+            dl[i] = l;
+        }
+        if (opt.dither >= 2) {
+            /* Ordered dithering (Bayer or blue-noise 8x8 matrix): shift
+             * each cell's luma by a position-dependent threshold of
+             * +/- half a ramp step, so cells near a glyph boundary flip
+             * in a fine texture instead of banding. No error feedback. */
+            const unsigned char (*tm)[8] = (opt.dither == 3) ? BLUE8 : BAYER8;
+            double spread = 255.0 / (ramp_len - 1);
+            for (int y = 0; y < rows; y++)
+                for (int x = 0; x < cols; x++) {
+                    size_t i = (size_t)y * cols + x;
+                    dl[i] += ((tm[y & 7][x & 7] + 0.5) / 64.0 - 0.5) *
+                             spread;
+                }
+        } else {
+            /* Floyd-Steinberg error diffusion */
+            for (int y = 0; y < rows; y++) {
+                for (int x = 0; x < cols; x++) {
+                    size_t i = (size_t)y * cols + x;
+                    double v = dl[i];
+                    int idx = (int)(v * (ramp_len - 1) / 255.0 + 0.5);
+                    if (idx > ramp_len - 1)
+                        idx = ramp_len - 1;
+                    double q = idx * 255.0 / (ramp_len - 1);
+                    double err = v - q;
+                    dl[i] = q;
+                    if (x + 1 < cols)
+                        dl[i + 1] += err * 7.0 / 16.0;
+                    if (y + 1 < rows) {
+                        if (x > 0)
+                            dl[i + cols - 1] += err * 3.0 / 16.0;
+                        dl[i + cols] += err * 5.0 / 16.0;
+                        if (x + 1 < cols)
+                            dl[i + cols + 1] += err * 1.0 / 16.0;
+                    }
+                }
+            }
+        }
+    }
+
+    /* ---- luma + blur buffers (only needed for edge detection; cell
+     * luminance is derived from the averaged color above) ---- */
+    unsigned char *luma = NULL;
+    unsigned char *blur = opt.edge_thresh > 0 ? malloc(2 * npix) : NULL;
+    if (opt.edge_thresh > 0 && !blur) {
+        fprintf(stderr, "asciiify: out of memory\n");
+        return 1;
+    }
+    if (blur) {
+        luma = blur + npix;
+        for (size_t i = 0; i < npix; i++)
+            luma[i] = (unsigned char)((2126u * rgba[4 * i] +
+                                       7152u * rgba[4 * i + 1] +
+                                       722u * rgba[4 * i + 2]) / 10000u);
+        blur3x3(luma, blur, w, h);
+    }
+
+    /* Sobel magnitude normalization: max |grad| = 4*255*sqrt(2) ~= 1442.5,
+     * mapped onto the user-facing 0..255 edge scale. */
+    const double NORM = 255.0 / 1442.5;
+    double tnorm = (double)opt.edge_thresh / NORM;
+    double thresh2 = tnorm * tnorm;
+    int edge_on = opt.edge_thresh > 0;
+
+    /* ---- render ---- */
+    size_t rowcap = (size_t)cols * 48 + 64;
+    char *rowbuf = malloc(rowcap);
+    if (!rowbuf) {
+        fprintf(stderr, "asciiify: out of memory\n");
+        return 1;
+    }
+
+    /* SGR state, tracked across the whole output so a color code is only
+     * emitted when it actually changes. */
+    int sgr_used = 0;
+    int p_fr = -1, p_fg = -1, p_fb = -1; /* prev fg truecolor */
+    int p_q = -1;                        /* prev fg xterm256  */
+    int p_br = -1, p_bg = -1, p_bb = -1; /* prev bg truecolor */
+    int p_ink = -1;                      /* prev bgfill ink   */
+
+    for (int cy = 0; cy < rows; cy++) {
+        int py0 = (int)((long long)cy * h / rows);
+        int py1 = (int)((long long)(cy + 1) * h / rows);
+        if (py1 <= py0)
+            py1 = py0 + 1;
+        if (py1 > h) {
+            py0 = h - 1;
+            py1 = h;
+        }
+
+        int n = 0;
+        for (int cx = 0; cx < cols; cx++) {
+            int px0 = (int)((long long)cx * w / cols);
+            int px1 = (int)((long long)(cx + 1) * w / cols);
+            if (px1 <= px0)
+                px1 = px0 + 1;
+            if (px1 > w) {
+                px0 = w - 1;
+                px1 = w;
+            }
+
+            size_t ci = (size_t)cy * cols + cx;
+            int ar = cell_r[ci], ag = cell_g[ci], ab = cell_b[ci];
+            int al = cell_l[ci];
+
+            /* edge pass: max-pooled Sobel over the cell footprint */
+            int use_edge = 0, ev = 1, eidx = 0;
+            if (edge_on) {
+                int best2 = 0, bgx = 0, bgy = 0;
+                for (int y = py0; y < py1; y++)
+                    for (int x = px0; x < px1; x++) {
+                        int gx = sobel_gx(blur, w, h, x, y);
+                        int gy = sobel_gy(blur, w, h, x, y);
+                        int m2 = gx * gx + gy * gy;
+                        if (m2 > best2) {
+                            best2 = m2;
+                            bgx = gx;
+                            bgy = gy;
+                        }
+                    }
+                if ((double)best2 >= thresh2) {
+                    use_edge = 1;
+                    ev = (abs(bgx) >= abs(bgy));
+                    double mag = sqrt((double)best2) * NORM; /* 0..255 */
+                    double span = 255.0 - (double)opt.edge_thresh;
+                    if (span < 1.0)
+                        span = 1.0;
+                    eidx = (int)((mag - (double)opt.edge_thresh) * 8.0 / span);
+                    if (eidx > 7)
+                        eidx = 7;
+                    if (eidx < 0)
+                        eidx = 0;
+                }
+            }
+
+            /* glyph choice */
+            const char *cp;
+            int clen;
+            if (use_edge) {
+                cp = utf8_nth(ev ? EDGE_V : EDGE_H, eidx, &clen);
+            } else if (dl) {
+                /* dithered: dl holds the dithered luma; re-derive the
+                 * glyph index with rounding (fs levels round-trip exactly;
+                 * Bayer offsets shift cells across ramp boundaries) */
+                int idx = (int)(dl[ci] * (ramp_len - 1) / 255.0 + 0.5);
+                if (idx < 0)
+                    idx = 0;
+                if (idx > ramp_len - 1)
+                    idx = ramp_len - 1;
+                if (opt.invert)
+                    idx = ramp_len - 1 - idx;
+                cp = utf8_nth(ramp, idx, &clen);
+            } else {
+                int lc = opt.invert ? 255 - al : al;
+                int idx;
+                if (opt.gamma == 1.0) {
+                    idx = lc * (ramp_len - 1) / 255; /* exact, as before */
+                } else {
+                    double t = pow(lc / 255.0, 1.0 / opt.gamma);
+                    idx = (int)(t * (ramp_len - 1) + 0.5);
+                    if (idx < 0)
+                        idx = 0;
+                    if (idx > ramp_len - 1)
+                        idx = ramp_len - 1;
+                }
+                cp = utf8_nth(ramp, idx, &clen);
+            }
+
+            /* color emission, diff-tracked */
+            switch (opt.mode) {
+            case MODE_LUMA:
+                if (al != p_fr) {
+                    n += ap_str(rowbuf + n, "\x1b[38;2;");
+                    n += ap_u(rowbuf + n, (unsigned)al);
+                    rowbuf[n++] = ';';
+                    n += ap_u(rowbuf + n, (unsigned)al);
+                    rowbuf[n++] = ';';
+                    n += ap_u(rowbuf + n, (unsigned)al);
+                    rowbuf[n++] = 'm';
+                    p_fr = al;
+                    sgr_used = 1;
+                }
+                break;
+            case MODE_256: {
+                int q = xterm256_quantize(ar, ag, ab);
+                if (q != p_q) {
+                    n += ap_str(rowbuf + n, "\x1b[38;5;");
+                    n += ap_u(rowbuf + n, (unsigned)q);
+                    rowbuf[n++] = 'm';
+                    p_q = q;
+                    sgr_used = 1;
+                }
+                break;
+            }
+            case MODE_BGFILL:
+                if (ar != p_br || ag != p_bg || ab != p_bb) {
+                    n += ap_str(rowbuf + n, "\x1b[48;2;");
+                    n += ap_u(rowbuf + n, (unsigned)ar);
+                    rowbuf[n++] = ';';
+                    n += ap_u(rowbuf + n, (unsigned)ag);
+                    rowbuf[n++] = ';';
+                    n += ap_u(rowbuf + n, (unsigned)ab);
+                    rowbuf[n++] = 'm';
+                    p_br = ar;
+                    p_bg = ag;
+                    p_bb = ab;
+                    sgr_used = 1;
+                }
+                {
+                    int ink = bgfill_ink(ar, ag, ab);
+                    if (ink != p_ink) {
+                        n += ap_str(rowbuf + n, "\x1b[38;2;");
+                        n += ap_u(rowbuf + n, (unsigned)ink);
+                        rowbuf[n++] = ';';
+                        n += ap_u(rowbuf + n, (unsigned)ink);
+                        rowbuf[n++] = ';';
+                        n += ap_u(rowbuf + n, (unsigned)ink);
+                        rowbuf[n++] = 'm';
+                        p_ink = ink;
+                        sgr_used = 1;
+                    }
+                }
+                break;
+            case MODE_PLAIN:
+                break; /* glyphs only: no SGR emitted at all */
+            case MODE_TRUECOLOR:
+            default:
+                if (ar != p_fr || ag != p_fg || ab != p_fb) {
+                    n += ap_str(rowbuf + n, "\x1b[38;2;");
+                    n += ap_u(rowbuf + n, (unsigned)ar);
+                    rowbuf[n++] = ';';
+                    n += ap_u(rowbuf + n, (unsigned)ag);
+                    rowbuf[n++] = ';';
+                    n += ap_u(rowbuf + n, (unsigned)ab);
+                    rowbuf[n++] = 'm';
+                    p_fr = ar;
+                    p_fg = ag;
+                    p_fb = ab;
+                    sgr_used = 1;
+                }
+                break;
+            }
+
+            memcpy(rowbuf + n, cp, (size_t)clen);
+            n += clen;
+        }
+
+        /* reset SGR state at the very end of the last row (no stray line) */
+        if (sgr_used && cy == rows - 1) {
+            rowbuf[n++] = '\x1b';
+            rowbuf[n++] = '[';
+            rowbuf[n++] = '0';
+            rowbuf[n++] = 'm';
+        }
+        rowbuf[n++] = '\n';
+        fwrite(rowbuf, 1, (size_t)n, stdout);
+    }
+
+    free(rowbuf);
+    free(cell_r);
+    free(cell_g);
+    free(cell_b);
+    free(cell_l);
+    free(hist);
+    free(dl);
+    free(blur); /* luma aliases into this allocation when edges are on */
+    stbi_image_free(rgba);
+    return 0;
+}

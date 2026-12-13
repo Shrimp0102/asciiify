@@ -1,0 +1,7 @@
+asciiify
+*.o
+test/gen/
+test/out/
+test/src/
+__pycache__/
+*.pyc
