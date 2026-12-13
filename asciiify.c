@@ -42,6 +42,7 @@
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -174,6 +175,53 @@ static const char *utf8_nth(const char *s, int idx, int *len)
     }
     *len = 0;
     return (const char *)p;
+}
+
+/* Strict UTF-8 validity: well-formed lead bytes, correct continuation
+ * bytes, no truncation, no overlong encodings, no surrogates, nothing
+ * above U+10FFFF. Custom ramps must fail cleanly instead of letting
+ * utf8_count/utf8_nth walk off the end of a malformed string. */
+static int utf8_valid(const char *s)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        unsigned b = *p;
+        int need; /* continuation bytes required */
+        unsigned top;
+        if (b < 0x80) {
+            p++;
+            continue;
+        } else if (b < 0xC2) {
+            return 0; /* 0xC0/0xC1 overlong; 0x80-0xBF bare continuation */
+        } else if (b < 0xE0) {
+            need = 1;
+            top = b & 0x1F;
+        } else if (b < 0xF0) {
+            need = 2;
+            top = b & 0x0F;
+        } else if (b <= 0xF4) {
+            need = 3;
+            top = b & 0x07;
+        } else {
+            return 0; /* 0xF5-0xFF: above U+10FFFF */
+        }
+        for (int k = 1; k <= need; k++)
+            if ((p[k] & 0xC0) != 0x80)
+                return 0; /* also catches truncation at the NUL */
+        if (need == 2) {
+            if (top == 0x00 && (p[1] & 0xE0) == 0x80)
+                return 0; /* overlong 3-byte (< U+0800) */
+            if (top == 0x0D && (p[1] & 0xE0) == 0xA0)
+                return 0; /* surrogate U+D800..U+DFFF */
+        } else if (need == 3) {
+            if (top == 0x00 && p[1] < 0x90)
+                return 0; /* overlong 4-byte (< U+10000) */
+            if (top == 0x04 && p[1] > 0x8F)
+                return 0; /* above U+10FFFF */
+        }
+        p += need + 1;
+    }
+    return 1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -398,7 +446,10 @@ static int jpeg_exif_orientation(const unsigned char *buf, size_t len)
             if (tiff_u16(tiff + 2, be) != 42)
                 return 0; /* not a TIFF header */
             uint32_t ifd = tiff_u32(tiff + 4, be);
-            if (ifd + 2 > tlen)
+            /* size_t arithmetic: ifd + 2 must not wrap uint32_t. A crafted
+             * EXIF can carry ifd = 0xFFFFFFFE, which passes a uint32 check
+             * (wraps to 0) and then reads ~4 GiB outside the TIFF block. */
+            if ((size_t)ifd + 2 > tlen)
                 return 0;
             unsigned n = tiff_u16(tiff + ifd, be);
             for (unsigned e = 0; e < n; e++) {
@@ -495,6 +546,14 @@ static unsigned char *slurp_stdin(size_t *len_out)
         return NULL;
     for (;;) {
         if (len == cap) {
+            /* Guard the doubling: cap * 2 wraps size_t on 32-bit platforms
+             * (realloc(buf, 0) is implementation-defined), which would turn
+             * the next fread into a heap overflow. 64-bit never gets here
+             * (realloc fails first), but the guard makes it explicit. */
+            if (cap > SIZE_MAX / 2) {
+                free(buf);
+                return NULL;
+            }
             unsigned char *nb = realloc(buf, cap * 2);
             if (!nb) {
                 free(buf);
@@ -519,6 +578,30 @@ static int term_cols(void)
         ws.ws_col > 0)
         return ws.ws_col;
     return 100;
+}
+
+/* Pixel bounds of cell (cx, cy) on the cols x rows grid. Shared by the
+ * extraction and render loops so the clamping logic exists exactly once
+ * (and cannot drift between them). */
+static void cell_bounds(int cx, int cy, int cols, int rows, int w, int h,
+                        int *px0, int *py0, int *px1, int *py1)
+{
+    *py0 = (int)((long long)cy * h / rows);
+    *py1 = (int)((long long)(cy + 1) * h / rows);
+    if (*py1 <= *py0)
+        *py1 = *py0 + 1;
+    if (*py1 > h) {
+        *py0 = h - 1;
+        *py1 = h;
+    }
+    *px0 = (int)((long long)cx * w / cols);
+    *px1 = (int)((long long)(cx + 1) * w / cols);
+    if (*px1 <= *px0)
+        *px1 = *px0 + 1;
+    if (*px1 > w) {
+        *px0 = w - 1;
+        *px1 = w;
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -608,6 +691,10 @@ int main(int argc, char **argv)
                 opt.ramp = optarg;
             else {
                 fprintf(stderr, "asciiify: empty ramp\n");
+                return 1;
+            }
+            if (!utf8_valid(opt.ramp)) {
+                fprintf(stderr, "asciiify: invalid UTF-8 in ramp\n");
                 return 1;
             }
             break;
@@ -710,15 +797,27 @@ int main(int argc, char **argv)
     unsigned char *membuf = NULL;
     size_t memlen = 0;
     int w = 0, h = 0, comp = 0;
+    /* All heap buffers, NULL-initialized up front so the cleanup label
+     * at the end frees whatever is live regardless of which stage an
+     * error occurred at (free(NULL) is a no-op). Keeps error/OOM paths
+     * leak-clean for LeakSanitizer. */
+    int *cell_r = NULL, *cell_g = NULL, *cell_b = NULL, *cell_l = NULL;
+    int (*hist)[256] = NULL;
+    double *dl = NULL;
+    unsigned char *blur = NULL, *luma = NULL;
+    char *rowbuf = NULL;
+    int rc = 0;
     if (!strcmp(imgpath, "-")) {
         membuf = slurp_stdin(&memlen);
         if (!membuf || memlen == 0) {
             fprintf(stderr, "asciiify: nothing readable on stdin\n");
-            return 1;
+            rc = 1;
+            goto cleanup;
         }
         if (memlen > (size_t)INT_MAX) {
             fprintf(stderr, "asciiify: stdin image too large\n");
-            return 1;
+            rc = 1;
+            goto cleanup;
         }
     } else {
         FILE *f = fopen(imgpath, "rb");
@@ -758,8 +857,8 @@ int main(int argc, char **argv)
             fprintf(stderr,
                     "asciiify: image too large: %d x %d (~%.0f MP, max %d MP)\n",
                     iw, ih, (double)iw * ih / 1e6, MAX_PIXELS / 1000000);
-            free(membuf);
-            return 1;
+            rc = 1;
+            goto cleanup;
         }
     }
     int is_jpeg = memlen >= 2 && membuf[0] == 0xFF && membuf[1] == 0xD8;
@@ -768,10 +867,11 @@ int main(int argc, char **argv)
     if (!rgba || w <= 0 || h <= 0) {
         fprintf(stderr, "asciiify: cannot load '%s': %s\n", imgpath,
                 stbi_failure_reason());
-        free(membuf);
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
     free(membuf);
+    membuf = NULL; /* cleanup label frees it too; free(NULL) is safe */
     /* JPEGs from phones/cameras store pixels rotated/flipped relative to
      * the scene and record the fix in an EXIF orientation tag; apply it
      * so photos render upright (PNG/GIF carry no EXIF orientation). */
@@ -779,8 +879,8 @@ int main(int argc, char **argv)
         unsigned char *rot = apply_exif_orientation(rgba, &w, &h, orient);
         if (!rot) {
             fprintf(stderr, "asciiify: out of memory\n");
-            stbi_image_free(rgba);
-            return 1;
+            rc = 1;
+            goto cleanup;
         }
         rgba = rot;
     }
@@ -833,40 +933,27 @@ int main(int argc, char **argv)
     int ramp_len = utf8_count(ramp);
     if (ramp_len < 2) {
         fprintf(stderr, "asciiify: ramp needs at least 2 glyphs\n");
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
 
     /* ---- per-cell color extraction (the fidelity guarantee) ---- */
     size_t ncell = (size_t)rows * (size_t)cols;
-    int *cell_r = malloc(ncell * sizeof(int));
-    int *cell_g = malloc(ncell * sizeof(int));
-    int *cell_b = malloc(ncell * sizeof(int));
-    int *cell_l = malloc(ncell * sizeof(int));
-    int (*hist)[256] = NULL;
+    cell_r = malloc(ncell * sizeof(int));
+    cell_g = malloc(ncell * sizeof(int));
+    cell_b = malloc(ncell * sizeof(int));
+    cell_l = malloc(ncell * sizeof(int));
     if (!cell_r || !cell_g || !cell_b || !cell_l ||
         (opt.extractor == 1 && !(hist = malloc(3 * sizeof *hist)))) {
         fprintf(stderr, "asciiify: out of memory\n");
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
 
     for (int cy = 0; cy < rows; cy++) {
-        int py0 = (int)((long long)cy * h / rows);
-        int py1 = (int)((long long)(cy + 1) * h / rows);
-        if (py1 <= py0)
-            py1 = py0 + 1;
-        if (py1 > h) {
-            py0 = h - 1;
-            py1 = h;
-        }
         for (int cx = 0; cx < cols; cx++) {
-            int px0 = (int)((long long)cx * w / cols);
-            int px1 = (int)((long long)(cx + 1) * w / cols);
-            if (px1 <= px0)
-                px1 = px0 + 1;
-            if (px1 > w) {
-                px0 = w - 1;
-                px1 = w;
-            }
+            int px0, py0, px1, py1;
+            cell_bounds(cx, cy, cols, rows, w, h, &px0, &py0, &px1, &py1);
             size_t ci = (size_t)cy * cols + cx;
             int ar, ag, ab;
             if (hist) {
@@ -913,15 +1000,21 @@ int main(int argc, char **argv)
      * error diffusion or Bayer ordered thresholding. Only the glyph
      * channel is dithered; emitted colors stay the exact cell averages,
      * so the fidelity guarantee is untouched. ---- */
-    double *dl = NULL;
     if (opt.dither) {
         dl = malloc(ncell * sizeof(double));
         if (!dl) {
             fprintf(stderr, "asciiify: out of memory\n");
-            return 1;
+            rc = 1;
+            goto cleanup;
         }
         for (size_t i = 0; i < ncell; i++) {
-            double l = cell_l[i];
+            /* Invert before gamma so the dithered path maps glyphs with
+             * the same curve as the non-dithered path (which inverts the
+             * luma first, then applies gamma). Gamma on the raw luma plus
+             * a post-quantization index flip produced a different midtone
+             * mapping whenever --invert and --gamma met --dither. */
+            double l = opt.invert ? 255.0 - (double)cell_l[i]
+                                  : (double)cell_l[i];
             if (opt.gamma != 1.0)
                 l = 255.0 * pow(l / 255.0, 1.0 / opt.gamma);
             dl[i] = l;
@@ -967,11 +1060,11 @@ int main(int argc, char **argv)
 
     /* ---- luma + blur buffers (only needed for edge detection; cell
      * luminance is derived from the averaged color above) ---- */
-    unsigned char *luma = NULL;
-    unsigned char *blur = opt.edge_thresh > 0 ? malloc(2 * npix) : NULL;
+    blur = opt.edge_thresh > 0 ? malloc(2 * npix) : NULL;
     if (opt.edge_thresh > 0 && !blur) {
         fprintf(stderr, "asciiify: out of memory\n");
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
     if (blur) {
         luma = blur + npix;
@@ -991,10 +1084,11 @@ int main(int argc, char **argv)
 
     /* ---- render ---- */
     size_t rowcap = (size_t)cols * 48 + 64;
-    char *rowbuf = malloc(rowcap);
+    rowbuf = malloc(rowcap);
     if (!rowbuf) {
         fprintf(stderr, "asciiify: out of memory\n");
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
 
     /* SGR state, tracked across the whole output so a color code is only
@@ -1006,25 +1100,10 @@ int main(int argc, char **argv)
     int p_ink = -1;                      /* prev bgfill ink   */
 
     for (int cy = 0; cy < rows; cy++) {
-        int py0 = (int)((long long)cy * h / rows);
-        int py1 = (int)((long long)(cy + 1) * h / rows);
-        if (py1 <= py0)
-            py1 = py0 + 1;
-        if (py1 > h) {
-            py0 = h - 1;
-            py1 = h;
-        }
-
         int n = 0;
         for (int cx = 0; cx < cols; cx++) {
-            int px0 = (int)((long long)cx * w / cols);
-            int px1 = (int)((long long)(cx + 1) * w / cols);
-            if (px1 <= px0)
-                px1 = px0 + 1;
-            if (px1 > w) {
-                px0 = w - 1;
-                px1 = w;
-            }
+            int px0, py0, px1, py1;
+            cell_bounds(cx, cy, cols, rows, w, h, &px0, &py0, &px1, &py1);
 
             size_t ci = (size_t)cy * cols + cx;
             int ar = cell_r[ci], ag = cell_g[ci], ab = cell_b[ci];
@@ -1066,16 +1145,15 @@ int main(int argc, char **argv)
             if (use_edge) {
                 cp = utf8_nth(ev ? EDGE_V : EDGE_H, eidx, &clen);
             } else if (dl) {
-                /* dithered: dl holds the dithered luma; re-derive the
-                 * glyph index with rounding (fs levels round-trip exactly;
-                 * Bayer offsets shift cells across ramp boundaries) */
+                /* dithered: dl holds the (inverted, gamma-adjusted)
+                 * dithered luma; re-derive the glyph index with rounding
+                 * (fs levels round-trip exactly; Bayer offsets shift
+                 * cells across ramp boundaries) */
                 int idx = (int)(dl[ci] * (ramp_len - 1) / 255.0 + 0.5);
                 if (idx < 0)
                     idx = 0;
                 if (idx > ramp_len - 1)
                     idx = ramp_len - 1;
-                if (opt.invert)
-                    idx = ramp_len - 1 - idx;
                 cp = utf8_nth(ramp, idx, &clen);
             } else {
                 int lc = opt.invert ? 255 - al : al;
@@ -1183,7 +1261,9 @@ int main(int argc, char **argv)
         fwrite(rowbuf, 1, (size_t)n, stdout);
     }
 
-    free(rowbuf);
+cleanup:
+    free(membuf);
+    stbi_image_free(rgba);
     free(cell_r);
     free(cell_g);
     free(cell_b);
@@ -1191,6 +1271,6 @@ int main(int argc, char **argv)
     free(hist);
     free(dl);
     free(blur); /* luma aliases into this allocation when edges are on */
-    stbi_image_free(rgba);
-    return 0;
+    free(rowbuf);
+    return rc;
 }
