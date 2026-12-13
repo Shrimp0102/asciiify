@@ -117,7 +117,7 @@ static void usage(FILE *out)
         "\n"
         "Options:\n"
         "  -w, --cols N       output width in columns\n"
-        "                     (default: terminal width, or 100 if piped)\n"
+        "                     (0 = auto; default: terminal width, or 100 if piped)\n"
         "  -a, --aspect R     cell height:width ratio (default: 2.0)\n"
         "  -e, --edges N      edge threshold 0-255, 0 disables\n"
         "                     (default: 64)\n"
@@ -823,26 +823,29 @@ int main(int argc, char **argv)
         FILE *f = fopen(imgpath, "rb");
         if (!f) {
             fprintf(stderr, "asciiify: cannot open '%s'\n", imgpath);
-            return 1;
+            rc = 1;
+            goto cleanup;
         }
         if (fseek(f, 0, SEEK_END) != 0) {
             fclose(f);
             fprintf(stderr, "asciiify: cannot seek '%s'\n", imgpath);
-            return 1;
+            rc = 1;
+            goto cleanup;
         }
         long fsz = ftell(f);
         if (fsz <= 0 || fsz > 1073741824L) { /* 1 GiB cap */
             fclose(f);
             fprintf(stderr, "asciiify: '%s' is empty or over 1 GiB\n", imgpath);
-            return 1;
+            rc = 1;
+            goto cleanup;
         }
         rewind(f);
         membuf = malloc((size_t)fsz);
         if (!membuf || fread(membuf, 1, (size_t)fsz, f) != (size_t)fsz) {
-            free(membuf);
             fclose(f);
             fprintf(stderr, "asciiify: cannot read '%s'\n", imgpath);
-            return 1;
+            rc = 1;
+            goto cleanup; /* cleanup frees membuf (NULL if malloc failed) */
         }
         fclose(f);
         memlen = (size_t)fsz;
@@ -1083,7 +1086,11 @@ int main(int argc, char **argv)
     int edge_on = opt.edge_thresh > 0;
 
     /* ---- render ---- */
-    size_t rowcap = (size_t)cols * 48 + 64;
+    /* Per-cell worst case: BGFILL emits bg SGR (19 B) + ink fg SGR (19 B) +
+     * a 4-byte UTF-8 glyph = 42 B (clen <= 4 is structural — utf8_valid()
+     * rejects longer leads). The old 48/cell + 64 was provably safe; 64+128
+     * adds slack for future emission changes. */
+    size_t rowcap = (size_t)cols * 64 + 128;
     rowbuf = malloc(rowcap);
     if (!rowbuf) {
         fprintf(stderr, "asciiify: out of memory\n");
