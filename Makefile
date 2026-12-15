@@ -17,6 +17,7 @@ uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/asciiify
 
 clean:
-	rm -f asciiify
+	rm -f asciiify asciiify_san gmon.out
+	rm -rf test/gen test/out test/bench/raw scripts/__pycache__ test/__pycache__
 
 .PHONY: test install uninstall clean

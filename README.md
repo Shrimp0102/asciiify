@@ -38,7 +38,15 @@ directional block glyphs.*
   libc + libm, single pass over the image. A 4K frame renders in ~0.3 s.
 - **Aspect-correct geometry.** Accounts for terminal glyphs being ~2:1
   (tunable with `--aspect`).
-- **Four output modes** — truecolor, background-fill, xterm-256, luma.
+- **Five output modes** — truecolor, background-fill, xterm-256, luma, and
+  two-color half-block (`▀` with independent fg/bg per cell).
+- **Terminal color policy.** `--color auto|always|never` decouples color
+  emission from mode: `auto` probes the terminal (TTY, `NO_COLOR`, `TERM`,
+  `COLORTERM`) and downgrades truecolor → xterm-256 → plain text as needed;
+  omitting the flag keeps the historical always-SGR behavior for scripts.
+- **Small-output preset.** `--preset small` scales the edge threshold per
+  cell with local contrast (Weber's law), keeping structure readable at
+  40–80 columns — glyphs change, emitted colors stay bit-exact.
 - **Five glyph ramps** — classic, blocks, simple, progressive-braille `dots`,
   or any custom string.
 - **Works on anything stb_image decodes**: PNG, JPEG, BMP, TGA, GIF, PSD,
@@ -169,8 +177,8 @@ program is two source files. Works on Linux, macOS, and WSL.
 install to `/usr/local/bin`:
 
 ```sh
-curl -fsSL https://github.com/Shrimp0102/asciiify/archive/refs/tags/v1.1.1.tar.gz | tar xz
-cd asciiify-1.1.1
+curl -fsSL https://github.com/Shrimp0102/asciiify/archive/refs/tags/v1.2.0.tar.gz | tar xz
+cd asciiify-1.2.0
 make
 sudo make install
 ```
@@ -186,13 +194,13 @@ repo and compile in place:
 
 ```sh
 mkdir asciiify && cd asciiify
-curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.1.1/asciiify.c
-curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.1.1/stb_image.h
+curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.2.0/asciiify.c
+curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.2.0/stb_image.h
 cc -O2 -std=c11 -o asciiify asciiify.c -lm
 ./asciiify photo.jpg
 ```
 
-To install a different version, swap `v1.1.1` for any tag
+To install a different version, swap `v1.2.0` for any tag
 (`git ls-remote --tags https://github.com/Shrimp0102/asciiify.git` lists
 them). The binary is ~96 KB with no runtime dependencies — copy it anywhere.
 
@@ -227,7 +235,7 @@ asciiify [options] -          # read image from stdin
 | `-w, --cols N` | output width in columns | terminal width (100 if piped) |
 | `-a, --aspect R` | cell height : width ratio | `2.0` |
 | `-e, --edges N` | edge threshold, 0–255 (0 disables) | `64` |
-| `-m, --mode MODE` | `truecolor` \| `bgfill` \| `256` \| `luma` | `truecolor` |
+| `-m, --mode MODE` | `truecolor` \| `bgfill` \| `256` \| `luma` \| `halfblock` | `truecolor` |
 | `-r, --ramp RAMP` | `classic` \| `blocks` \| `simple` \| `dots` \| custom string | `classic` |
 | `-d, --dither[=fs\|bayer\|blue]` | dithering: Floyd–Steinberg (default), Bayer ordered, or blue noise | off |
 | `-i, --invert` | invert the luminance mapping | off |
@@ -240,6 +248,8 @@ asciiify [options] -          # read image from stdin
 | `--sharpen N` | luma unsharp mask for glyph contrast, 0.0–2.0 | `0.0` |
 | `--perceptual` | index the ramp by CIE L* instead of Rec.709 | Rec.709 |
 | `--plain` | plain text: glyphs only, no ANSI escapes | off |
+| `--color POLICY` | `auto` \| `always` \| `never` — ANSI color policy (see [Terminal color support](#terminal-color-support)) | historical: SGR per `--mode`, even when piped |
+| `--preset NAME` | `small` — adaptive edge threshold for 40–80 column output (glyphs only; colors unchanged) | off |
 
 Examples:
 
@@ -256,6 +266,9 @@ asciiify --gamma 1.8 dark-photo.jpg    # lift shadows in the glyph texture
 asciiify --sharpen 0.6 photo.jpg       # boost glyph contrast at region edges
 asciiify --perceptual photo.jpg        # CIE L* ramp indexing, even dark midtones
 asciiify --plain -w 200 photo.jpg > ascii.txt   # no ANSI, safe for pipes/diffs
+asciiify --color auto photo.jpg        # adapt color to the terminal
+asciiify -m halfblock photo.png        # two colors per cell, max fidelity
+asciiify --preset small -w 60 icon.png # readable at small sizes
 ffmpeg -i video.mp4 -frames:v 1 -f image2 - | asciiify -
 ```
 
@@ -276,6 +289,50 @@ Ramps are ordered dark → light. A custom ramp is any string of glyphs, e.g.
   numerically. For
   terminals or pipes without truecolor.
 - **`luma`** — grayscale truecolor; luminance only, no chroma.
+- **`halfblock`** — every cell is `▀` (U+2580) with the cell's *top-half*
+  box average as foreground and *bottom-half* average as background: two
+  exact colors per character, the highest color resolution of any mode.
+  Unlike `bgfill` (one averaged color painted as the cell background with a
+  contrast glyph on top), halfblock samples both halves of the cell
+  independently — no glyph texture, no edge pass, dithering and sharpening
+  are skipped. Odd cell heights give the extra row to the top half; 1-row
+  cells reuse the top color for the background. Under xterm-256 both halves
+  quantize independently.
+
+## Terminal color support
+
+`--color` decides *whether* and *how richly* output is colored, separately
+from `--mode`:
+
+| Policy | Behavior |
+| --- | --- |
+| omitted | Historical behavior: SGR per `--mode`, even when piped — scripts that parse colored output keep working. |
+| `always` | Same as omitted (force SGR on). |
+| `never` | Glyphs only, identical to `--plain`, under any mode. |
+| `auto` | Probe the environment, in order: stdout is a TTY (pipes/redirects → plain text, so scripts never receive stray SGR); `NO_COLOR` set → plain; `TERM=dumb` → plain; `COLORTERM=truecolor`/`24bit` → 24-bit SGR; `TERM=*256color` → xterm-256 SGR; otherwise plain. |
+
+Under `auto` on a 256-color terminal, color modes downgrade to xterm-256
+SGR (nearest palette entry, delta-E chosen); an explicit `-m 256` is never
+upgraded to truecolor. `--plain` wins over every policy — it stays
+glyphs-only.
+
+## Choosing a mode
+
+- **Default look, exact colors** → `truecolor` (default). Glyph texture +
+  per-cell averaged color.
+- **Photo-like saturation** → `bgfill`. Color as background, high-contrast
+  glyph ink on top.
+- **Maximum color fidelity per character** → `halfblock`. Two exact colors
+  per cell; best for photos/icons on truecolor terminals, largest output.
+- **No truecolor terminal** → `-m 256`, or `--color auto` from any mode.
+- **Pipes, files, diffs** → `--color auto` (plain when piped) or `--plain`.
+- **Small output (40–80 cols) where structure matters** → add
+  `--preset small`; adaptive per-cell edge thresholds keep lines and
+  boundaries readable without changing any emitted color.
+
+Measured comparison against chafa (speed, memory, output size, previews):
+[`test/bench/results.md`](test/bench/results.md) — reproduce with
+`python3 scripts/benchmark.py`.
 
 ## How it works
 
@@ -337,6 +394,22 @@ are excellent, feature-rich renderers. asciiify's niche is different: a
 single-file C program with an edge-first rendering model and a test suite
 that *proves* color fidelity — small enough to audit, embed, or vendor.
 
+A reproducible head-to-head (same fixtures, matched dimensions and color
+depth; versions, commands, elapsed time, peak memory, output bytes, and
+side-by-side previews) lives in
+[`test/bench/results.md`](test/bench/results.md). Reproduce with:
+
+```sh
+python3 scripts/gen_bench_fixtures.py   # deterministic fixtures
+python3 scripts/benchmark.py            # chafa/jp2a optional; skipped if absent
+```
+
+Headline (80 columns, 5 reps, min elapsed): asciiify renders 1.5–7× faster
+than chafa at matched grids with ~25% lower peak RSS, and its diff-tracked
+SGR output is smaller than chafa's full-color output on every fixture.
+chafa leads on 256-color compactness and feature breadth (animation, more
+formats); asciiify leads on speed, color fidelity guarantees, and footprint.
+
 ## Tests
 
 `make test` runs:
@@ -360,6 +433,16 @@ that *proves* color fidelity — small enough to audit, embed, or vendor.
   classified by gradient angle with no cross-talk
 - edge sensitivity at the default threshold: photo-fraction fixtures must
   still produce directional edge glyphs (guards the percentile agreement gate)
+- `--color` policy: `never` == `--plain`, `always` == default piped output,
+  `auto` plain when piped; on a real pty, `auto` honors `COLORTERM`
+  (truecolor), `TERM=*256color` (xterm-256), `TERM=dumb`/`NO_COLOR` (plain),
+  and never upgrades `-m 256`
+- `--preset small`: glyph texture changes at 60 columns while the emitted
+  SGR color sequence stays byte-identical; edge sensitivity preserved on
+  detailed art
+- `halfblock`: hand-checkable 2×2 fixture verifies fg=red/bg=blue U+2580
+  exactly; odd heights, 1×1 inputs, `--bg` compositing, xterm-256 downgrade,
+  and the glyphs-only `--color never` fallback
 - **color accuracy**: `test/check_colors.py` re-implements the cell geometry
   and rounding in Python, parses the emitted ANSI stream, and asserts every
   cell matches the source image's box average (currently exact, delta 0).

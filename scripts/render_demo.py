@@ -59,18 +59,31 @@ def parse_cells(text):
                 i += 1
                 continue
             params = m.group(1)
-            if params == "0":
-                fg = bg = None
-            elif params.startswith("38;2;"):
-                _, _, r, g, b = params.split(";")
-                fg = (int(r), int(g), int(b))
-            elif params.startswith("48;2;"):
-                _, _, r, g, b = params.split(";")
-                bg = (int(r), int(g), int(b))
-            elif params.startswith("38;5;"):
-                fg = xterm_color(int(params.split(";")[2]))
-            elif params.startswith("48;5;"):
-                bg = xterm_color(int(params.split(";")[2]))
+            # tokenize SGR params so combined sequences (e.g. chafa's
+            # "38;2;r;g;b;48;2;r;g;b") parse as well as single ones
+            parts = params.split(";") if params else []
+            j = 0
+            while j < len(parts):
+                p = parts[j]
+                if p == "0":
+                    fg = bg = None
+                elif p == "38" and j + 1 < len(parts) and parts[j + 1] == "2" \
+                        and j + 4 < len(parts):
+                    fg = (int(parts[j + 2]), int(parts[j + 3]), int(parts[j + 4]))
+                    j += 4
+                elif p == "38" and j + 1 < len(parts) and parts[j + 1] == "5" \
+                        and j + 2 < len(parts):
+                    fg = xterm_color(int(parts[j + 2]))
+                    j += 2
+                elif p == "48" and j + 1 < len(parts) and parts[j + 1] == "2" \
+                        and j + 4 < len(parts):
+                    bg = (int(parts[j + 2]), int(parts[j + 3]), int(parts[j + 4]))
+                    j += 4
+                elif p == "48" and j + 1 < len(parts) and parts[j + 1] == "5" \
+                        and j + 2 < len(parts):
+                    bg = xterm_color(int(parts[j + 2]))
+                    j += 2
+                j += 1
             i = m.end()
             continue
         ch = text[i]

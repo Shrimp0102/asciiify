@@ -53,7 +53,7 @@ if [ -f "$GEN/testsrc.png" ]; then
     pass "stdin pipe"
 
     # all modes run
-    for m in truecolor bgfill 256 luma; do
+    for m in truecolor bgfill 256 luma halfblock; do
         $BIN -w 40 -m "$m" "$IMG" >/dev/null || fail "mode $m failed"
     done
     pass "all output modes"
@@ -258,6 +258,135 @@ if [ -c /dev/full ]; then
     pass "stdout failure reporting (/dev/full)"
 else
     echo "skip: /dev/full unavailable"
+fi
+
+# --- v1.2: --color policy (auto|always|never) ---
+ESC=$(printf '\033')
+$BIN --color bogus test/fixtures/px2.png >/dev/null 2>&1 && fail "--color should reject bad values"
+pass "--color validation"
+
+if [ -f "$GEN/testsrc.png" ]; then
+    IMG="$GEN/testsrc.png"
+
+    # --color never: glyphs only under any mode, identical to --plain
+    $BIN -w 40 --color never "$IMG" > "$OUT/color_never.txt" || fail "--color never failed"
+    grep -q "$ESC" "$OUT/color_never.txt" && fail "--color never emitted ANSI"
+    $BIN -w 40 --plain "$IMG" | cmp -s - "$OUT/color_never.txt" || fail "--color never should equal --plain output"
+    pass "--color never (glyphs only, == --plain)"
+
+    # omitted flag keeps the historical behavior: SGR even when piped
+    $BIN -w 40 "$IMG" > "$OUT/color_default.txt" || fail "default render failed"
+    grep -q "$ESC" "$OUT/color_default.txt" || fail "default output lost its SGR"
+    $BIN -w 40 --color always "$IMG" | cmp -s - "$OUT/color_default.txt" || fail "--color always should equal default output"
+    $BIN -w 40 --plain --color always "$IMG" | grep -q "$ESC" && fail "--plain should win over --color always"
+    pass "--color always == default piped; --plain wins"
+
+    # --color auto piped (no TTY in the test env): plain text, == --plain
+    $BIN -w 40 --color auto "$IMG" > "$OUT/color_auto_pipe.txt" || fail "--color auto failed"
+    grep -q "$ESC" "$OUT/color_auto_pipe.txt" && fail "--color auto should be plain when piped"
+    $BIN -w 40 --plain "$IMG" | cmp -s - "$OUT/color_auto_pipe.txt" || fail "auto-piped should equal --plain"
+    pass "--color auto (plain when piped)"
+
+    # auto on a real TTY: COLORTERM -> truecolor, *256color -> xterm-256,
+    # dumb/NO_COLOR -> plain; -m 256 never upgrades. Runs the command with
+    # stdout attached to a pty: script(1) when present, else python3's pty
+    # (python3 is already a test dependency via check_colors.py).
+    run_pty() {
+        if command -v script >/dev/null 2>&1; then
+            script -qec "$1" /dev/null > "$2" 2>/dev/null
+        else
+            python3 - "$1" > "$2" 2>/dev/null <<'PYEOF'
+import pty, sys
+sys.exit(pty.spawn(["/bin/sh", "-c", sys.argv[1]]))
+PYEOF
+        fi
+    }
+    if command -v script >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1; then
+        run_pty "env TERM=xterm-256color COLORTERM=truecolor $BIN -w 40 --color auto $IMG" "$OUT/tty_true.txt" || fail "pty run failed"
+        grep -q "38;2;" "$OUT/tty_true.txt" || fail "auto on truecolor TTY should emit 38;2"
+        run_pty "env -u COLORTERM TERM=xterm-256color $BIN -w 40 --color auto $IMG" "$OUT/tty_256.txt" || fail "pty run failed"
+        grep -q "38;5;" "$OUT/tty_256.txt" || fail "auto on 256color TTY should emit 38;5"
+        grep -q "38;2;" "$OUT/tty_256.txt" && fail "auto on 256color TTY should not emit truecolor"
+        run_pty "env TERM=dumb COLORTERM=truecolor $BIN -w 40 --color auto $IMG" "$OUT/tty_dumb.txt" || fail "pty run failed"
+        grep -q "$ESC" "$OUT/tty_dumb.txt" && fail "auto on dumb TERM should be plain"
+        run_pty "env TERM=xterm-256color COLORTERM=truecolor NO_COLOR=1 $BIN -w 40 --color auto $IMG" "$OUT/tty_nc.txt" || fail "pty run failed"
+        grep -q "$ESC" "$OUT/tty_nc.txt" && fail "NO_COLOR should disable color"
+        run_pty "env TERM=xterm-256color COLORTERM=truecolor $BIN -w 40 -m 256 --color auto $IMG" "$OUT/tty_m256.txt" || fail "pty run failed"
+        grep -q "38;5;" "$OUT/tty_m256.txt" || fail "-m 256 should emit 38;5"
+        grep -q "38;2;" "$OUT/tty_m256.txt" && fail "-m 256 should never upgrade to truecolor"
+        # halfblock under a 256-color TTY: both halves quantized
+        run_pty "env -u COLORTERM TERM=xterm-256color $BIN -w 20 -m halfblock --color auto $IMG" "$OUT/hb_pty256.txt" || fail "pty run failed"
+        grep -q "38;5;" "$OUT/hb_pty256.txt" || fail "halfblock on 256 TTY should emit 38;5"
+        grep -q "38;2;" "$OUT/hb_pty256.txt" && fail "halfblock on 256 TTY should not emit truecolor"
+        pass "--color auto TTY hints (truecolor/256/dumb/NO_COLOR; -m 256 + halfblock)"
+    else
+        echo "skip: pty tests (no script(1) or python3)"
+    fi
+fi
+
+# --- v1.2: --preset small (adaptive edge gate) ---
+$BIN --preset bogus test/fixtures/px2.png >/dev/null 2>&1 && fail "--preset should reject bad values"
+pass "--preset validation"
+
+if [ -f "$GEN/testsrc.png" ]; then
+    # at 60 cols the preset changes glyph texture but every SGR value
+    # and its order stay identical (the preset only retargets glyphs)
+    $BIN -w 60 "$GEN/testsrc.png" > "$OUT/preset_off.txt" || fail "render failed"
+    $BIN -w 60 --preset small "$GEN/testsrc.png" > "$OUT/preset_on.txt" || fail "preset render failed"
+    cmp -s "$OUT/preset_off.txt" "$OUT/preset_on.txt" && fail "--preset small did not change glyphs at 60 cols"
+    grep -oE '38;2;[0-9]+;[0-9]+;[0-9]+' "$OUT/preset_off.txt" > "$OUT/preset_sgr_off.txt"
+    grep -oE '38;2;[0-9]+;[0-9]+;[0-9]+' "$OUT/preset_on.txt" > "$OUT/preset_sgr_on.txt"
+    cmp -s "$OUT/preset_sgr_off.txt" "$OUT/preset_sgr_on.txt" || fail "--preset small changed SGR values"
+    pass "--preset small (glyph texture changes, SGR sequence identical)"
+
+    # edge sensitivity must not regress on detailed art
+    if [ -f "$GEN/mandelbrot.png" ]; then
+        $BIN -w 90 --preset small "$GEN/mandelbrot.png" > "$OUT/preset_mandel.txt" || fail "preset mandelbrot failed"
+        NE=$(grep -o '[╱╲▁▂▃▄▅▆▇█▉▊▋▌▍▎▏]' "$OUT/preset_mandel.txt" | wc -l)
+        [ "$NE" -gt 30 ] || fail "--preset small lost edge glyphs on mandelbrot ($NE)"
+        pass "--preset small (edge sensitivity preserved)"
+    fi
+fi
+
+# --- v1.2: halfblock mode (two-color U+2580) ---
+# hand-checkable committed fixtures: 1x1 green, 2x2 red-over-blue,
+# 2x3 red,red,blue (odd cell height)
+$BIN -w 1 -m halfblock test/fixtures/hb2.png > "$OUT/hb2.out" || fail "halfblock render failed"
+printf '\033[38;2;255;0;0m\033[48;2;0;0;255m\342\226\200\033[0m\n' > "$OUT/hb2.expect"
+cmp -s "$OUT/hb2.out" "$OUT/hb2.expect" || fail "hb2: expected fg=red(255,0,0) bg=blue(0,0,255) U+2580 reset"
+pass "halfblock 2x2 (fg=red top half, bg=blue bottom half)"
+
+# odd cell height: the top half takes the extra row (red,red | blue)
+$BIN -w 1 -m halfblock test/fixtures/hb3.png | cmp -s - "$OUT/hb2.expect" || fail "hb3 odd-height mismatch"
+pass "halfblock odd height (top half gets extra row)"
+
+# 1x1: the bottom half is empty, so bg reuses the top color
+$BIN -w 1 -m halfblock test/fixtures/hb1.png > "$OUT/hb1.out" || fail "1x1 halfblock failed"
+printf '\033[38;2;0;255;0m\033[48;2;0;255;0m\342\226\200\033[0m\n' > "$OUT/hb1.expect"
+cmp -s "$OUT/hb1.out" "$OUT/hb1.expect" || fail "hb1 1x1 mismatch"
+pass "halfblock 1x1 (bg reuses top color)"
+
+if [ -f "$GEN/testsrc.png" ]; then
+    $BIN -w 20 -m halfblock "$GEN/testsrc.png" > "$OUT/hb_tc.txt" || fail "halfblock render failed"
+    grep -q "38;2;" "$OUT/hb_tc.txt" || fail "halfblock should emit fg truecolor"
+    grep -q "48;2;" "$OUT/hb_tc.txt" || fail "halfblock should emit bg truecolor"
+    $BIN -w 20 -m bgfill "$GEN/testsrc.png" > "$OUT/hb_bgfill.txt" || fail "bgfill render failed"
+    cmp -s "$OUT/hb_tc.txt" "$OUT/hb_bgfill.txt" && fail "halfblock should differ from bgfill"
+    pass "halfblock emits independent fg+bg; differs from bgfill"
+
+    # --bg compositing applies before the half sampling
+    if [ -f "$GEN/alpha.png" ]; then
+        $BIN -w 30 -m halfblock "$GEN/alpha.png" > "$OUT/hb_alpha0.txt" || fail "halfblock alpha failed"
+        $BIN -w 30 -m halfblock --bg 255,0,255 "$GEN/alpha.png" > "$OUT/hb_alpha1.txt" || fail "halfblock --bg failed"
+        cmp -s "$OUT/hb_alpha0.txt" "$OUT/hb_alpha1.txt" && fail "--bg should change halfblock output"
+        pass "halfblock respects --bg compositing"
+    fi
+
+    # glyph-only fallback: every line is U+2580, no ANSI at all
+    $BIN -w 20 -m halfblock --color never "$GEN/testsrc.png" > "$OUT/hb_never.txt" || fail "halfblock never failed"
+    grep -q "$ESC" "$OUT/hb_never.txt" && fail "halfblock --color never emitted ANSI"
+    LC_ALL=C tr -d '\n\342\226\200' < "$OUT/hb_never.txt" | grep -q . && fail "halfblock plain stream should be all U+2580"
+    pass "halfblock --color never (all U+2580, no ANSI)"
 fi
 
 echo "ALL TESTS PASSED"

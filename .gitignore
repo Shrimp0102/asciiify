@@ -1,7 +1,9 @@
 asciiify
+asciiify_san
 *.o
 test/gen/
 test/out/
+test/bench/raw/
 test/src/
 __pycache__/
 *.pyc

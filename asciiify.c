@@ -53,7 +53,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-#define VERSION "1.1.1"
+#define VERSION "1.2.0"
 
 /* Refuse to decode images larger than this: stb allocates ~4 bytes per
  * pixel (plus slack) and we allocate more buffers on top, so absurd
@@ -109,9 +109,18 @@ static const char *EDGE_BACK = "\xe2\x95\xb2";  /* U+2572 */
 /* Options                                                             */
 /* ------------------------------------------------------------------ */
 
-enum { MODE_TRUECOLOR = 0, MODE_BGFILL, MODE_256, MODE_LUMA, MODE_PLAIN };
+enum { MODE_TRUECOLOR = 0, MODE_BGFILL, MODE_256, MODE_LUMA, MODE_PLAIN,
+       MODE_HALF };
 enum { OPT_BRIGHTNESS = 256, OPT_CONTRAST, OPT_SATURATION, OPT_BG,
-       OPT_EXTRACTOR, OPT_PLAIN, OPT_SHARPEN, OPT_PERCEPTUAL };
+       OPT_EXTRACTOR, OPT_PLAIN, OPT_SHARPEN, OPT_PERCEPTUAL, OPT_COLOR,
+       OPT_PRESET };
+
+/* --color policy. COLOR_UNSET (flag omitted) keeps the historical
+ * behavior: SGR is emitted per --mode regardless of TTY/NO_COLOR, so
+ * scripts that parse the colored output keep working. */
+enum { COLOR_UNSET = -1, COLOR_AUTO, COLOR_ALWAYS, COLOR_NEVER };
+/* resolved emission depth used by the render loop */
+enum { DEPTH_NONE = 0, DEPTH_256, DEPTH_TRUE };
 
 typedef struct {
     int cols;         /* output width in columns; 0 = auto (terminal) */
@@ -130,6 +139,8 @@ typedef struct {
     double gamma;     /* midtone curve for glyph mapping; 1.0 = off   */
     double sharpen;   /* luma unsharp mask 0.0-2.0; glyph channel only */
     int perceptual;   /* 1 = CIE L* ramp-index luma; 0 = Rec.709 */
+    int color;        /* COLOR_* policy; COLOR_UNSET = historical behavior */
+    int adaptive_edge; /* 1 = Weber-scaled edge gate + strong-edge bypass */
 } Options;
 
 static void usage(FILE *out)
@@ -146,7 +157,8 @@ static void usage(FILE *out)
         "  -a, --aspect R     cell height:width ratio (default: 2.0)\n"
         "  -e, --edges N      edge threshold 0-255, 0 disables\n"
         "                     (default: 64)\n"
-        "  -m, --mode MODE    truecolor (default) | bgfill | 256 | luma\n"
+        "  -m, --mode MODE    truecolor (default) | bgfill | 256 | luma |\n"
+        "                     halfblock\n"
         "  -r, --ramp RAMP    glyph ramp, dark to light:\n"
         "                     classic (default) | blocks | simple | dots |\n"
         "                     <string>\n"
@@ -165,6 +177,16 @@ static void usage(FILE *out)
         "      --perceptual     index ramp by CIE L* lightness\n"
         "                     (default: Rec.709; evens out dark midtones)\n"
         "      --color-extractor E   average (default) | median\n"
+        "      --color auto|always|never\n"
+        "                     color policy (default: emit SGR per --mode,\n"
+        "                     the historical behavior, even when piped)\n"
+        "                     auto: stdout TTY + NO_COLOR + TERM/COLORTERM\n"
+        "                     hints -> truecolor, xterm-256, or plain text\n"
+        "                     never: glyphs only (same output as --plain)\n"
+        "      --preset small quality preset for 40-80 column output:\n"
+        "                     adaptive edge gate (Weber-scaled threshold +\n"
+        "                     strong-edge bypass) keeps thin lines and faint\n"
+        "                     structure visible; colors are untouched\n"
         "      --plain          plain text: glyphs only, no ANSI\n"
         "  -h, --help         show this help\n"
         "  -V, --version      show version\n",
@@ -615,6 +637,33 @@ static int term_cols(void)
     return 100;
 }
 
+/* Resolve the --color auto policy from environment hints, in order:
+ * stdout TTY status first (pipes/redirects get clean text so scripts
+ * never receive stray SGR), then NO_COLOR (any non-empty value disables
+ * color, per no-color.org), then TERM=dumb (no SGR at all, even with
+ * COLORTERM set), then COLORTERM (truecolor/24bit -> full RGB), then
+ * TERM (*256color -> xterm-256; anything unknown -> conservative
+ * plain-text fallback). */
+static int detect_color_depth(void)
+{
+    if (!isatty(STDOUT_FILENO))
+        return DEPTH_NONE;
+    const char *nc = getenv("NO_COLOR");
+    if (nc && *nc)
+        return DEPTH_NONE;
+    const char *term = getenv("TERM");
+    if (term && !strcmp(term, "dumb"))
+        return DEPTH_NONE;
+    const char *ct = getenv("COLORTERM");
+    if (ct && (!strcmp(ct, "truecolor") || !strcmp(ct, "24bit")))
+        return DEPTH_TRUE;
+    if (term) {
+        if (strstr(term, "256color"))
+            return DEPTH_256;
+    }
+    return DEPTH_NONE;
+}
+
 /* Pixel bounds of cell (cx, cy) on the cols x rows grid. Shared by the
  * extraction and render loops so the clamping logic exists exactly once
  * (and cannot drift between them). */
@@ -675,6 +724,20 @@ static int glyph_idx(double l, int ramp_len)
     return idx;
 }
 
+/* Weber-style local-contrast scaling for the --preset small adaptive
+ * edge gate: a cell whose luma range is small (flat or low-contrast
+ * region) gets a proportionally lower edge threshold so faint structure
+ * is not gated out; a range of 160+ keeps the full user threshold. The
+ * p90-equivalent agreement gate still suppresses noise at the lowered
+ * threshold — only genuine (if faint) structure passes. */
+static inline double weber_factor(int range)
+{
+    double f = range / 160.0;
+    if (f < 0.35)
+        f = 0.35;
+    return f > 1.0 ? 1.0 : f;
+}
+
 /* ------------------------------------------------------------------ */
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
@@ -686,7 +749,7 @@ int main(int argc, char **argv)
         .ramp = NULL, .invert = 0, .dither = 0, .brightness = 0,
         .contrast = 100, .saturation = 100, .extractor = 0, .bg_set = 0,
         .bg_r = 0, .bg_g = 0, .bg_b = 0, .gamma = 1.0, .sharpen = 0.0,
-        .perceptual = 0
+        .perceptual = 0, .color = COLOR_UNSET, .adaptive_edge = 0
     };
     const char *imgpath = NULL;
 
@@ -706,6 +769,8 @@ int main(int argc, char **argv)
         { "gamma", required_argument, 0, 'Y' },
         { "sharpen", required_argument, 0, OPT_SHARPEN },
         { "perceptual", no_argument, 0, OPT_PERCEPTUAL },
+        { "color", required_argument, 0, OPT_COLOR },
+        { "preset", required_argument, 0, OPT_PRESET },
         { "plain", no_argument, 0, OPT_PLAIN },
         { "help", no_argument, 0, 'h' },
         { "version", no_argument, 0, 'V' },
@@ -745,9 +810,12 @@ int main(int argc, char **argv)
                 opt.mode = MODE_256;
             else if (!strcmp(optarg, "luma"))
                 opt.mode = MODE_LUMA;
+            else if (!strcmp(optarg, "halfblock"))
+                opt.mode = MODE_HALF;
             else {
                 fprintf(stderr,
-                        "asciiify: unknown mode '%s' (truecolor|bgfill|256|luma)\n",
+                        "asciiify: unknown mode '%s' "
+                        "(truecolor|bgfill|256|luma|halfblock)\n",
                         optarg);
                 return 1;
             }
@@ -851,6 +919,29 @@ int main(int argc, char **argv)
         case OPT_PERCEPTUAL:
             opt.perceptual = 1;
             break;
+        case OPT_COLOR:
+            if (!strcmp(optarg, "auto"))
+                opt.color = COLOR_AUTO;
+            else if (!strcmp(optarg, "always"))
+                opt.color = COLOR_ALWAYS;
+            else if (!strcmp(optarg, "never"))
+                opt.color = COLOR_NEVER;
+            else {
+                fprintf(stderr,
+                        "asciiify: unknown --color '%s' (auto|always|never)\n",
+                        optarg);
+                return 1;
+            }
+            break;
+        case OPT_PRESET:
+            if (!strcmp(optarg, "small"))
+                opt.adaptive_edge = 1;
+            else {
+                fprintf(stderr, "asciiify: unknown preset '%s' (small)\n",
+                        optarg);
+                return 1;
+            }
+            break;
         case OPT_PLAIN:
             opt.mode = MODE_PLAIN;
             break;
@@ -874,6 +965,24 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    /* ---- color policy resolution ----
+     * Omitted flag (COLOR_UNSET) keeps the historical behavior: SGR per
+     * --mode regardless of TTY/NO_COLOR, so scripts that parse the
+     * colored output keep working. --plain is a mode, so it stays
+     * glyphs-only under every policy; --color never collapses to the
+     * same glyphs-only output; auto picks the depth from environment
+     * hints (see detect_color_depth). Under DEPTH_256, color modes are
+     * downgraded to xterm-256 SGR; explicit --mode 256 is never
+     * upgraded. */
+    int depth;
+    if (opt.color == COLOR_NEVER)
+        depth = DEPTH_NONE;
+    else if (opt.color == COLOR_AUTO)
+        depth = detect_color_depth();
+    else
+        depth = DEPTH_TRUE; /* COLOR_ALWAYS or COLOR_UNSET */
+    int eff_mode = (depth == DEPTH_NONE) ? MODE_PLAIN : opt.mode;
+
     /* ---- load image ----
      * Everything is read into memory first: the pixel-count guard below
      * needs the raw bytes before stb can allocate anything. */
@@ -886,6 +995,7 @@ int main(int argc, char **argv)
      * error occurred at (free(NULL) is a no-op). Keeps error/OOM paths
      * leak-clean for LeakSanitizer. */
     int *cell_r = NULL, *cell_g = NULL, *cell_b = NULL, *cell_l = NULL;
+    int *cell_rng = NULL; /* per-cell luma range (--preset small only) */
     int (*hist)[256] = NULL;
     double *dl = NULL;
     double *sh = NULL;   /* unsharp-masked glyph luma (--sharpen > 0 only) */
@@ -1063,7 +1173,8 @@ int main(int argc, char **argv)
     cell_b = malloc(ncell * sizeof(int));
     cell_l = malloc(ncell * sizeof(int));
     if (!cell_r || !cell_g || !cell_b || !cell_l ||
-        (opt.extractor == 1 && !(hist = malloc(3 * sizeof *hist)))) {
+        (opt.extractor == 1 && !(hist = malloc(3 * sizeof *hist))) ||
+        (opt.adaptive_edge && !(cell_rng = malloc(ncell * sizeof(int))))) {
         fprintf(stderr, "asciiify: out of memory\n");
         rc = 1;
         goto cleanup;
@@ -1075,6 +1186,9 @@ int main(int argc, char **argv)
             cell_bounds(cx, cy, cols, rows, w, h, &px0, &py0, &px1, &py1);
             size_t ci = (size_t)cy * cols + cx;
             int ar, ag, ab;
+            /* luma min/max for the --preset small adaptive edge gate;
+             * stays unused (no per-pixel cost) when cell_rng is NULL */
+            int lmin = 255, lmax = 0;
             if (hist) {
                 /* median: one histogram pass per channel */
                 memset(hist, 0, 3 * 256 * sizeof(int));
@@ -1084,6 +1198,13 @@ int main(int argc, char **argv)
                         hist[0][rp[4 * x]]++;
                         hist[1][rp[4 * x + 1]]++;
                         hist[2][rp[4 * x + 2]]++;
+                        if (cell_rng) {
+                            int lv = (2126 * rp[4 * x] +
+                                      7152 * rp[4 * x + 1] +
+                                      722 * rp[4 * x + 2]) / 10000;
+                            if (lv < lmin) lmin = lv;
+                            if (lv > lmax) lmax = lv;
+                        }
                     }
                 }
                 int cnt = (px1 - px0) * (py1 - py0);
@@ -1100,6 +1221,13 @@ int main(int argc, char **argv)
                         sr += rp[4 * x];
                         sg += rp[4 * x + 1];
                         sb += rp[4 * x + 2];
+                        if (cell_rng) {
+                            int lv = (2126 * rp[4 * x] +
+                                      7152 * rp[4 * x + 1] +
+                                      722 * rp[4 * x + 2]) / 10000;
+                            if (lv < lmin) lmin = lv;
+                            if (lv > lmax) lmax = lv;
+                        }
                     }
                 }
                 unsigned long cnt =
@@ -1108,6 +1236,8 @@ int main(int argc, char **argv)
                 ag = (int)((sg + cnt / 2) / cnt);
                 ab = (int)((sb + cnt / 2) / cnt);
             }
+            if (cell_rng)
+                cell_rng[ci] = lmax - lmin;
             cell_r[ci] = ar;
             cell_g[ci] = ag;
             cell_b[ci] = ab;
@@ -1134,8 +1264,9 @@ int main(int argc, char **argv)
      * pixel-space edge blur), then luma + amount*(luma - blur).
      * Strictly the glyph channel: cell_r/g/b and every emitted color
      * are untouched, and amount == 0 leaves this NULL so the default
-     * integer glyph path stays bit-identical. ---- */
-    if (opt.sharpen > 0.0) {
+     * integer glyph path stays bit-identical. Ignored in halfblock mode
+     * (fixed glyph, no luma ramp). ---- */
+    if (opt.sharpen > 0.0 && opt.mode != MODE_HALF) {
         sh = malloc(ncell * sizeof(double));
         if (!sh) {
             fprintf(stderr, "asciiify: out of memory\n");
@@ -1163,8 +1294,8 @@ int main(int argc, char **argv)
     /* ---- optional dithering on the cell luma grid: Floyd-Steinberg
      * error diffusion or Bayer ordered thresholding. Only the glyph
      * channel is dithered; emitted colors stay the exact cell averages,
-     * so the fidelity guarantee is untouched. ---- */
-    if (opt.dither) {
+     * so the fidelity guarantee is untouched. Ignored in halfblock mode. ---- */
+    if (opt.dither && opt.mode != MODE_HALF) {
         dl = malloc(ncell * sizeof(double));
         if (!dl) {
             fprintf(stderr, "asciiify: out of memory\n");
@@ -1223,9 +1354,12 @@ int main(int argc, char **argv)
     }
 
     /* ---- luma + blur buffers (only needed for edge detection; cell
-     * luminance is derived from the averaged color above) ---- */
-    blur = opt.edge_thresh > 0 ? malloc(2 * npix) : NULL;
-    if (opt.edge_thresh > 0 && !blur) {
+     * luminance is derived from the averaged color above). halfblock
+     * mode never runs the edge pass: its two-color U+2580 is the
+     * feature and the edge glyph would overwrite it. ---- */
+    int edges_wanted = opt.edge_thresh > 0 && opt.mode != MODE_HALF;
+    blur = edges_wanted ? malloc(2 * npix) : NULL;
+    if (edges_wanted && !blur) {
         fprintf(stderr, "asciiify: out of memory\n");
         rc = 1;
         goto cleanup;
@@ -1245,9 +1379,7 @@ int main(int argc, char **argv)
     /* 4-way orientation sector boundary: tan(67.5 deg) = 1 + sqrt(2),
      * giving four equal 45-degree wedges (V / H / two diagonals). */
     const double DIAG_RATIO = 1.0 + sqrt(2.0);
-    double tnorm = (double)opt.edge_thresh / NORM;
-    double thresh2 = tnorm * tnorm;
-    int edge_on = opt.edge_thresh > 0;
+    int edge_on = edges_wanted;
 
     /* ---- render ---- */
     /* Per-cell worst case: BGFILL emits bg SGR (19 B) + ink fg SGR (19 B) +
@@ -1268,6 +1400,7 @@ int main(int argc, char **argv)
     int p_fr = -1, p_fg = -1, p_fb = -1; /* prev fg truecolor */
     int p_q = -1;                        /* prev fg xterm256  */
     int p_br = -1, p_bg = -1, p_bb = -1; /* prev bg truecolor */
+    int p_bq = -1;                       /* prev bg xterm256  */
     int p_ink = -1;                      /* prev bgfill ink   */
 
     for (int cy = 0; cy < rows; cy++) {
@@ -1284,8 +1417,24 @@ int main(int argc, char **argv)
             int use_edge = 0, eorient = 0, eidx = 0;
             if (edge_on) {
                 int best2 = 0, bgx = 0, bgy = 0, above = 0;
+                /* --preset small: Weber-scaled per-cell threshold (see
+                 * weber_factor) plus a strong-edge bypass: a cell whose
+                 * best gradient reaches 2.2x its own threshold carries
+                 * real structure even when too few pixels agree for the
+                 * p90 gate (thin high-contrast lines at small output).
+                 * With the preset off, cell_rng is NULL, so tcell ==
+                 * edge_thresh and t2 == thresh2: unchanged default. */
+                double tcell = (double)opt.edge_thresh;
+                double strong2 = -1.0;
+                if (cell_rng) {
+                    tcell *= weber_factor(cell_rng[ci]);
+                    double tsn = 2.2 * tcell / NORM;
+                    strong2 = tsn * tsn;
+                }
+                double t2n = tcell / NORM;
+                double t2 = t2n * t2n;
                 /* p90-equivalent agreement gate, no sort: the nearest-rank
-                 * 90th percentile of this cell's m2 values reaches thresh2
+                 * 90th percentile of this cell's m2 values reaches t2
                  * iff at least N - ceil(0.9 N) + 1 pixels do, so counting
                  * pixels above threshold IS the percentile test. Isolated
                  * hot pixels (1-2 px in a normal cell) can't reach it.
@@ -1302,7 +1451,7 @@ int main(int argc, char **argv)
                         int gx = sobel_gx(blur, w, h, x, y);
                         int gy = sobel_gy(blur, w, h, x, y);
                         int m2 = gx * gx + gy * gy;
-                        if ((double)m2 >= thresh2)
+                        if ((double)m2 >= t2)
                             above++;
                         if (m2 > best2) {
                             best2 = m2;
@@ -1310,7 +1459,8 @@ int main(int argc, char **argv)
                             bgy = gy;
                         }
                     }
-                if (above >= kmin && (double)best2 >= thresh2) {
+                if ((above >= kmin && (double)best2 >= t2) ||
+                    (strong2 >= 0.0 && (double)best2 >= strong2)) {
                     use_edge = 1;
                     /* 4-way orientation (eorient): the edge runs
                      * perpendicular to the gradient. Axis-dominant
@@ -1329,10 +1479,10 @@ int main(int argc, char **argv)
                     else
                         eorient = 3; /* backslash  */
                     double mag = sqrt((double)best2) * NORM; /* 0..255 */
-                    double span = 255.0 - (double)opt.edge_thresh;
+                    double span = 255.0 - tcell;
                     if (span < 1.0)
                         span = 1.0;
-                    eidx = (int)((mag - (double)opt.edge_thresh) * 8.0 / span);
+                    eidx = (int)((mag - tcell) * 8.0 / span);
                     if (eidx > 7)
                         eidx = 7;
                     if (eidx < 0)
@@ -1340,10 +1490,58 @@ int main(int argc, char **argv)
                 }
             }
 
+            /* halfblock mode: sample the cell's top and bottom halves
+             * separately for the two-color U+2580. The top half gets the
+             * extra row on odd cell heights; a one-row cell leaves the
+             * bottom half empty, so the top color is reused. Rounding
+             * matches the box-average path ((sum + cnt/2) / cnt). */
+            int hr = 0, hg = 0, hb = 0, jr = 0, jg = 0, jb = 0;
+            int half_mode = (opt.mode == MODE_HALF);
+            if (half_mode) {
+                int nrow = py1 - py0;
+                int th = (nrow + 1) / 2;
+                int cw = px1 - px0;
+                unsigned long sr = 0, sg = 0, sb = 0;
+                unsigned long hc;
+                for (int y = py0; y < py0 + th; y++) {
+                    const unsigned char *rp = rgba + (size_t)y * w * 4;
+                    for (int x = px0; x < px1; x++) {
+                        sr += rp[4 * x];
+                        sg += rp[4 * x + 1];
+                        sb += rp[4 * x + 2];
+                    }
+                }
+                hc = (unsigned long)th * (unsigned long)cw;
+                hr = (int)((sr + hc / 2) / hc);
+                hg = (int)((sg + hc / 2) / hc);
+                hb = (int)((sb + hc / 2) / hc);
+                jr = hr;
+                jg = hg;
+                jb = hb;
+                if (py0 + th < py1) {
+                    sr = sg = sb = 0;
+                    for (int y = py0 + th; y < py1; y++) {
+                        const unsigned char *rp = rgba + (size_t)y * w * 4;
+                        for (int x = px0; x < px1; x++) {
+                            sr += rp[4 * x];
+                            sg += rp[4 * x + 1];
+                            sb += rp[4 * x + 2];
+                        }
+                    }
+                    hc = (unsigned long)(py1 - py0 - th) * (unsigned long)cw;
+                    jr = (int)((sr + hc / 2) / hc);
+                    jg = (int)((sg + hc / 2) / hc);
+                    jb = (int)((sb + hc / 2) / hc);
+                }
+            }
+
             /* glyph choice */
             const char *cp;
             int clen;
-            if (use_edge) {
+            if (half_mode) {
+                cp = "\xe2\x96\x80"; /* U+2580 UPPER HALF BLOCK */
+                clen = 3;
+            } else if (use_edge) {
                 if (eorient < 2)
                     cp = utf8_nth(eorient == 0 ? EDGE_V : EDGE_H,
                                   eidx, &clen);
@@ -1388,14 +1586,25 @@ int main(int argc, char **argv)
             }
 
             /* color emission, diff-tracked */
-            switch (opt.mode) {
+            switch (eff_mode) {
             case MODE_LUMA: {
                 /* Rec.709 gray of the cell color — deliberately NOT
                  * cell_l: --perceptual retargets glyph selection (CIE
                  * L*) only and must not leak into the emitted SGR. Solid
                  * red emits gray 54 with or without --perceptual. */
                 int gl = (2126 * ar + 7152 * ag + 722 * ab) / 10000;
-                if (gl != p_fr) {
+                if (depth == DEPTH_256) {
+                    /* --color auto on an xterm-256 terminal: nearest
+                     * palette gray instead of truecolor */
+                    int q = xterm256_quantize(gl, gl, gl);
+                    if (q != p_q) {
+                        n += ap_str(rowbuf + n, "\x1b[38;5;");
+                        n += ap_u(rowbuf + n, (unsigned)q);
+                        rowbuf[n++] = 'm';
+                        p_q = q;
+                        sgr_used = 1;
+                    }
+                } else if (gl != p_fr) {
                     n += ap_str(rowbuf + n, "\x1b[38;2;");
                     n += ap_u(rowbuf + n, (unsigned)gl);
                     rowbuf[n++] = ';';
@@ -1419,22 +1628,40 @@ int main(int argc, char **argv)
                 }
                 break;
             }
-            case MODE_BGFILL:
-                if (ar != p_br || ag != p_bg || ab != p_bb) {
-                    n += ap_str(rowbuf + n, "\x1b[48;2;");
-                    n += ap_u(rowbuf + n, (unsigned)ar);
-                    rowbuf[n++] = ';';
-                    n += ap_u(rowbuf + n, (unsigned)ag);
-                    rowbuf[n++] = ';';
-                    n += ap_u(rowbuf + n, (unsigned)ab);
-                    rowbuf[n++] = 'm';
-                    p_br = ar;
-                    p_bg = ag;
-                    p_bb = ab;
-                    sgr_used = 1;
-                }
-                {
-                    int ink = bgfill_ink(ar, ag, ab);
+            case MODE_BGFILL: {
+                int ink = bgfill_ink(ar, ag, ab);
+                if (depth == DEPTH_256) {
+                    /* --color auto on an xterm-256 terminal */
+                    int qb = xterm256_quantize(ar, ag, ab);
+                    int qi = xterm256_quantize(ink, ink, ink);
+                    if (qb != p_bq) {
+                        n += ap_str(rowbuf + n, "\x1b[48;5;");
+                        n += ap_u(rowbuf + n, (unsigned)qb);
+                        rowbuf[n++] = 'm';
+                        p_bq = qb;
+                        sgr_used = 1;
+                    }
+                    if (qi != p_q) {
+                        n += ap_str(rowbuf + n, "\x1b[38;5;");
+                        n += ap_u(rowbuf + n, (unsigned)qi);
+                        rowbuf[n++] = 'm';
+                        p_q = qi;
+                        sgr_used = 1;
+                    }
+                } else {
+                    if (ar != p_br || ag != p_bg || ab != p_bb) {
+                        n += ap_str(rowbuf + n, "\x1b[48;2;");
+                        n += ap_u(rowbuf + n, (unsigned)ar);
+                        rowbuf[n++] = ';';
+                        n += ap_u(rowbuf + n, (unsigned)ag);
+                        rowbuf[n++] = ';';
+                        n += ap_u(rowbuf + n, (unsigned)ab);
+                        rowbuf[n++] = 'm';
+                        p_br = ar;
+                        p_bg = ag;
+                        p_bb = ab;
+                        sgr_used = 1;
+                    }
                     if (ink != p_ink) {
                         n += ap_str(rowbuf + n, "\x1b[38;2;");
                         n += ap_u(rowbuf + n, (unsigned)ink);
@@ -1448,11 +1675,74 @@ int main(int argc, char **argv)
                     }
                 }
                 break;
+            }
             case MODE_PLAIN:
                 break; /* glyphs only: no SGR emitted at all */
+            case MODE_HALF:
+                /* two-color halfblock: fg = top-half average, bg =
+                 * bottom-half average. eff_mode == MODE_HALF only when
+                 * depth != NONE (DEPTH_NONE collapses to MODE_PLAIN),
+                 * so the truecolor branch is the normal case; the 256
+                 * branch serves --color auto on xterm-256. */
+                if (depth == DEPTH_256) {
+                    int qf = xterm256_quantize(hr, hg, hb);
+                    int qb = xterm256_quantize(jr, jg, jb);
+                    if (qf != p_q) {
+                        n += ap_str(rowbuf + n, "\x1b[38;5;");
+                        n += ap_u(rowbuf + n, (unsigned)qf);
+                        rowbuf[n++] = 'm';
+                        p_q = qf;
+                        sgr_used = 1;
+                    }
+                    if (qb != p_bq) {
+                        n += ap_str(rowbuf + n, "\x1b[48;5;");
+                        n += ap_u(rowbuf + n, (unsigned)qb);
+                        rowbuf[n++] = 'm';
+                        p_bq = qb;
+                        sgr_used = 1;
+                    }
+                } else {
+                    if (hr != p_fr || hg != p_fg || hb != p_fb) {
+                        n += ap_str(rowbuf + n, "\x1b[38;2;");
+                        n += ap_u(rowbuf + n, (unsigned)hr);
+                        rowbuf[n++] = ';';
+                        n += ap_u(rowbuf + n, (unsigned)hg);
+                        rowbuf[n++] = ';';
+                        n += ap_u(rowbuf + n, (unsigned)hb);
+                        rowbuf[n++] = 'm';
+                        p_fr = hr;
+                        p_fg = hg;
+                        p_fb = hb;
+                        sgr_used = 1;
+                    }
+                    if (jr != p_br || jg != p_bg || jb != p_bb) {
+                        n += ap_str(rowbuf + n, "\x1b[48;2;");
+                        n += ap_u(rowbuf + n, (unsigned)jr);
+                        rowbuf[n++] = ';';
+                        n += ap_u(rowbuf + n, (unsigned)jg);
+                        rowbuf[n++] = ';';
+                        n += ap_u(rowbuf + n, (unsigned)jb);
+                        rowbuf[n++] = 'm';
+                        p_br = jr;
+                        p_bg = jg;
+                        p_bb = jb;
+                        sgr_used = 1;
+                    }
+                }
+                break;
             case MODE_TRUECOLOR:
             default:
-                if (ar != p_fr || ag != p_fg || ab != p_fb) {
+                if (depth == DEPTH_256) {
+                    /* --color auto on an xterm-256 terminal */
+                    int q = xterm256_quantize(ar, ag, ab);
+                    if (q != p_q) {
+                        n += ap_str(rowbuf + n, "\x1b[38;5;");
+                        n += ap_u(rowbuf + n, (unsigned)q);
+                        rowbuf[n++] = 'm';
+                        p_q = q;
+                        sgr_used = 1;
+                    }
+                } else if (ar != p_fr || ag != p_fg || ab != p_fb) {
                     n += ap_str(rowbuf + n, "\x1b[38;2;");
                     n += ap_u(rowbuf + n, (unsigned)ar);
                     rowbuf[n++] = ';';
@@ -1504,6 +1794,7 @@ cleanup:
     free(cell_g);
     free(cell_b);
     free(cell_l);
+    free(cell_rng);
     free(hist);
     free(dl);
     free(sh);

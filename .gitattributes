@@ -1,0 +1,8 @@
+# Normalize text files to LF in the repo; checkout uses native endings.
+* text=auto
+
+# Binary assets: never renormalize, never diff line-by-line.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
