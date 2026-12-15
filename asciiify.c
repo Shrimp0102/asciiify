@@ -1075,8 +1075,11 @@ static unsigned char *tiff_decode(const unsigned char *buf, size_t len,
     if (rps == 0 || rps > h)
         rps = h;
     uint32_t npp = (planar == 2) ? nstrips / (uint32_t)spp : nstrips;
-    if (npp == 0)
+    if (npp == 0) {
+        free(offs);
+        free(sbc);
         return tiff_fail("no strips per plane");
+    }
 
     /* largest decompressed strip (planar strips carry one plane: w
      * samples per row, not w*spp) */
@@ -1101,6 +1104,8 @@ static unsigned char *tiff_decode(const unsigned char *buf, size_t len,
         free(tmp);
         free(samples);
         free(rgba);
+        free(offs);
+        free(sbc);
         return tiff_fail("out of memory");
     }
 
@@ -1120,6 +1125,8 @@ static unsigned char *tiff_decode(const unsigned char *buf, size_t len,
             free(tmp);
             free(samples);
             free(rgba);
+            free(offs);
+            free(sbc);
             return tiff_fail("strip out of bounds");
         }
         const unsigned char *src = buf + offs[i];
@@ -1128,6 +1135,8 @@ static unsigned char *tiff_decode(const unsigned char *buf, size_t len,
                 free(tmp);
                 free(samples);
                 free(rgba);
+                free(offs);
+                free(sbc);
                 return tiff_fail("truncated strip");
             }
             memcpy(tmp, src, dec);
@@ -1234,6 +1243,8 @@ static unsigned char *tiff_decode(const unsigned char *buf, size_t len,
 
     free(tmp);
     free(samples);
+    free(offs);
+    free(sbc);
     *ow = (int)w;
     *oh = (int)h;
     return rgba;
