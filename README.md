@@ -32,7 +32,10 @@ directional block glyphs.*
   error across the cell grid; `--dither=bayer` uses ordered 8×8 thresholding
   for a finer, screen-door texture; `--dither=blue` uses a best-candidate
   blue-noise matrix for organic grain without Bayer's regular pattern.
-  Emitted colors stay exact either way.
+  Emitted colors stay exact either way. `--dither-intensity N` (0–100)
+  scales the diffusion/ordered offsets (0 = plain quantization), and
+  `--grain N` (0–100) adds deterministic film grain to glyph luma —
+  neither ever touches the emitted colors.
 - **Preprocessing.** `--brightness`, `--contrast`, `--saturation` adjust the
   image before sampling; `--bg R,G,B` composites alpha transparency onto a
   background color instead of ignoring it.
@@ -190,8 +193,8 @@ program is three source files. Works on Linux, macOS, and WSL.
 install to `/usr/local/bin`:
 
 ```sh
-curl -fsSL https://github.com/Shrimp0102/asciiify/archive/refs/tags/v1.4.0.tar.gz | tar xz
-cd asciiify-1.4.0
+curl -fsSL https://github.com/Shrimp0102/asciiify/archive/refs/tags/v1.5.0.tar.gz | tar xz
+cd asciiify-1.5.0
 make
 sudo make install
 ```
@@ -207,14 +210,14 @@ repo and compile in place:
 
 ```sh
 mkdir asciiify && cd asciiify
-curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.4.0/asciiify.c
-curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.4.0/stb_image.h
-curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.4.0/stb_image_write.h
+curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.5.0/asciiify.c
+curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.5.0/stb_image.h
+curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.5.0/stb_image_write.h
 cc -O2 -std=c11 -o asciiify asciiify.c -lm
 ./asciiify photo.jpg
 ```
 
-To install a different version, swap `v1.4.0` for any tag
+To install a different version, swap `v1.5.0` for any tag
 (`git ls-remote --tags https://github.com/Shrimp0102/asciiify.git` lists
 them). The binary is ~120 KB with no runtime dependencies — copy it anywhere.
 
@@ -252,6 +255,8 @@ asciiify [options] -          # read image from stdin
 | `-m, --mode MODE` | `truecolor` \| `bgfill` \| `256` \| `luma` \| `halfblock` \| `braille` | `truecolor` |
 | `-r, --ramp RAMP` | `classic` \| `blocks` \| `simple` \| `dots` \| custom string | `classic` |
 | `-d, --dither[=fs\|bayer\|blue]` | dithering: Floyd–Steinberg (default), Bayer ordered, or blue noise | off |
+| `--dither-intensity N` | dither strength 0–100; scales FS diffusion / ordered offsets | `100` |
+| `--grain N` | film grain 0–100; deterministic noise on glyph luma | `0` |
 | `-i, --invert` | invert the luminance mapping | off |
 | `--brightness N` | brightness offset, −100…100 | `0` |
 | `--contrast N` | contrast percent, 0…300 | `100` |
@@ -275,6 +280,8 @@ asciiify -m bgfill -r blocks photo.png
 asciiify -d -m luma gradient.png        # dithered grayscale
 asciiify --dither=bayer -m luma gradient.png  # ordered dither
 asciiify --dither=blue -m luma gradient.png   # blue-noise grain
+asciiify -d --dither-intensity 40 gradient.png  # weaker error diffusion
+asciiify --grain 60 photo.jpg           # film grain on glyph luma
 asciiify --contrast 140 --brightness 20 dark-photo.jpg
 asciiify --bg 255,255,255 logo.png      # flatten transparency onto white
 asciiify --gamma 1.8 dark-photo.jpg    # lift shadows in the glyph texture
@@ -510,6 +517,10 @@ graphics protocols (kitty/iTerm2/sixel), braille output, and QOI/TIFF input.
   render identity against the equivalent PNG (byte-identical output), plus
   chafa acceptance checks (skipped when chafa is absent), stdin equality,
   and clean-failure checks for corrupt/truncated/unsupported files
+- dither controls (`test/check_dither.py`): defaults byte-identical to
+  omitting the flags, intensity rescales each dither method's texture,
+  grain is deterministic and never changes emitted SGR colors, grain is
+  ignored in halfblock/braille mode, range validation, stdin equality
 - **color accuracy**: `test/check_colors.py` re-implements the cell geometry
   and rounding in Python, parses the emitted ANSI stream, and asserts every
   cell matches the source image's box average (currently exact, delta 0).

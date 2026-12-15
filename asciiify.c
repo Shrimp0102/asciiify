@@ -67,7 +67,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-#define VERSION "1.4.0"
+#define VERSION "1.5.0"
 
 /* Refuse to decode images larger than this: stb allocates ~4 bytes per
  * pixel (plus slack) and we allocate more buffers on top, so absurd
@@ -132,7 +132,7 @@ enum { MODE_TRUECOLOR = 0, MODE_BGFILL, MODE_256, MODE_LUMA, MODE_PLAIN,
 enum { PROTO_NONE = 0, PROTO_AUTO, PROTO_KITTY, PROTO_ITERM, PROTO_SIXEL };
 enum { OPT_BRIGHTNESS = 256, OPT_CONTRAST, OPT_SATURATION, OPT_BG,
        OPT_EXTRACTOR, OPT_PLAIN, OPT_SHARPEN, OPT_PERCEPTUAL, OPT_COLOR,
-       OPT_PRESET, OPT_PROTOCOL };
+       OPT_PRESET, OPT_PROTOCOL, OPT_DITHER_INTENSITY, OPT_GRAIN };
 
 /* --color policy. COLOR_UNSET (flag omitted) keeps the historical
  * behavior: SGR is emitted per --mode regardless of TTY/NO_COLOR, so
@@ -151,6 +151,8 @@ typedef struct {
     const char *ramp; /* UTF-8 ramp string, dark -> light            */
     int invert;       /* invert the luminance -> glyph mapping        */
     int dither;      /* 0=off, 1=FS, 2=Bayer, 3=blue noise */
+    int dither_intensity; /* 0..100; scales dither perturbation; 100=full */
+    int grain;       /* 0..100; deterministic film-grain noise on glyph luma */
     int brightness;   /* -100..100 added to every channel             */
     int contrast;     /* percent around mid-gray; 100 = off           */
     int saturation;   /* percent; 100 = off                           */
@@ -185,6 +187,12 @@ static void usage(FILE *out)
         "                     <string>\n"
         "  -d, --dither[=fs|bayer|blue]  dither glyphs: floyd-steinberg (default),\n"
         "                                bayer ordered, or blue noise\n"
+        "      --dither-intensity N  dither strength 0-100 (default: 100)\n"
+        "                            scales FS error diffusion and ordered\n"
+        "                            offsets; 0 = plain quantization\n"
+        "      --grain N             film grain 0-100 (default: 0)\n"
+        "                            deterministic noise added to glyph\n"
+        "                            luma before mapping (colors untouched)\n"
         "  -i, --invert       invert luminance mapping\n"
         "      --brightness N brightness offset -100..100 (default: 0)\n"
         "      --contrast N   contrast percent 0..300 (default: 100)\n"
@@ -1388,6 +1396,23 @@ static int glyph_idx(double l, int ramp_len)
     return idx;
 }
 
+/* Deterministic film grain (--grain): xorshift32 with a fixed seed, so
+ * the same image + options always yield the same noise (tests compare
+ * outputs byte-for-byte). Returns uniform noise in [-amplitude,
+ * +amplitude]. Noise is added to the raw cell luma before the invert/
+ * gamma mapping, in every glyph path, so dithered, sharpened, and plain
+ * renders see the same grain field. Glyph channel only — emitted colors
+ * stay the exact cell averages. */
+static int grain_noise(uint32_t *state, int amplitude)
+{
+    uint32_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return (int)(x % (uint32_t)(2 * amplitude + 1)) - amplitude;
+}
+
 /* Weber-style local-contrast scaling for the --preset small adaptive
  * edge gate: a cell whose luma range is small (flat or low-contrast
  * region) gets a proportionally lower edge threshold so faint structure
@@ -1801,7 +1826,8 @@ int main(int argc, char **argv)
 {
     Options opt = {
         .cols = 0, .aspect = 2.0, .edge_thresh = 64, .mode = MODE_TRUECOLOR,
-        .ramp = NULL, .invert = 0, .dither = 0, .brightness = 0,
+        .ramp = NULL, .invert = 0, .dither = 0, .dither_intensity = 100,
+        .grain = 0, .brightness = 0,
         .contrast = 100, .saturation = 100, .extractor = 0, .bg_set = 0,
         .bg_r = 0, .bg_g = 0, .bg_b = 0, .gamma = 1.0, .sharpen = 0.0,
         .perceptual = 0, .color = COLOR_UNSET, .adaptive_edge = 0,
@@ -1817,6 +1843,8 @@ int main(int argc, char **argv)
         { "ramp", required_argument, 0, 'r' },
         { "invert", no_argument, 0, 'i' },
         { "dither", optional_argument, 0, 'd' },
+        { "dither-intensity", required_argument, 0, OPT_DITHER_INTENSITY },
+        { "grain", required_argument, 0, OPT_GRAIN },
         { "brightness", required_argument, 0, OPT_BRIGHTNESS },
         { "contrast", required_argument, 0, OPT_CONTRAST },
         { "saturation", required_argument, 0, OPT_SATURATION },
@@ -1912,6 +1940,21 @@ int main(int argc, char **argv)
             else {
                 fprintf(stderr, "asciiify: unknown dither '%s' (fs|bayer|blue)\n",
                         optarg);
+                return 1;
+            }
+            break;
+        case OPT_DITHER_INTENSITY:
+            opt.dither_intensity = atoi(optarg);
+            if (opt.dither_intensity < 0 || opt.dither_intensity > 100) {
+                fprintf(stderr,
+                        "asciiify: --dither-intensity must be 0-100\n");
+                return 1;
+            }
+            break;
+        case OPT_GRAIN:
+            opt.grain = atoi(optarg);
+            if (opt.grain < 0 || opt.grain > 100) {
+                fprintf(stderr, "asciiify: --grain must be 0-100\n");
                 return 1;
             }
             break;
@@ -2439,7 +2482,12 @@ int main(int argc, char **argv)
      * channel is dithered; emitted colors stay the exact cell averages,
      * so the fidelity guarantee is untouched. Ignored in halfblock and
      * braille mode (braille thresholds sub-cells itself, no ramp
-     * quantization to dither). ---- */
+     * quantization to dither). --dither-intensity scales the diffusion /
+     * offsets (100 = full, 0 = plain quantization); --grain adds a
+     * deterministic noise field to the raw cell luma first. ---- */
+    /* deterministic grain field; consumed in row-major order by whichever
+     * glyph path runs (dither pre-pass here, or the render loop below) */
+    uint32_t gstate = 0x5A17E93Du;
     if (opt.dither && opt.mode != MODE_HALF && opt.mode != MODE_BRAILLE) {
         dl = malloc(ncell * sizeof(double));
         if (!dl) {
@@ -2455,9 +2503,14 @@ int main(int argc, char **argv)
              * mapping whenever --invert and --gamma met --dither. The
              * shared helper also clamps into 0..255: sharpen overshoot
              * outside that range would otherwise reach pow() as a
-             * negative base (NaN) and the int casts below as UB. */
-            dl[i] = glyph_luma(sh ? sh[i] : (double)cell_l[i], opt.invert,
-                               opt.gamma);
+             * negative base (NaN) and the int casts below as UB.
+             * --grain perturbs the raw luma before this mapping, same
+             * as the sharpened and plain glyph paths in the render
+             * loop, so all paths see one consistent grain field. */
+            double src = sh ? sh[i] : (double)cell_l[i];
+            if (opt.grain > 0)
+                src += grain_noise(&gstate, opt.grain);
+            dl[i] = glyph_luma(src, opt.invert, opt.gamma);
         }
         if (opt.dither >= 2) {
             /* Ordered dithering (Bayer or blue-noise 8x8 matrix): shift
@@ -2465,7 +2518,8 @@ int main(int argc, char **argv)
              * +/- half a ramp step, so cells near a glyph boundary flip
              * in a fine texture instead of banding. No error feedback. */
             const unsigned char (*tm)[8] = (opt.dither == 3) ? BLUE8 : BAYER8;
-            double spread = 255.0 / (ramp_len - 1);
+            double spread = 255.0 / (ramp_len - 1) *
+                            (opt.dither_intensity / 100.0);
             for (int y = 0; y < rows; y++)
                 for (int x = 0; x < cols; x++) {
                     size_t i = (size_t)y * cols + x;
@@ -2473,7 +2527,11 @@ int main(int argc, char **argv)
                              spread;
                 }
         } else {
-            /* Floyd-Steinberg error diffusion */
+            /* Floyd-Steinberg error diffusion; --dither-intensity scales
+             * how much of each cell's error reaches its neighbors (1.0 =
+             * full diffusion; multiplying by 1.0 is bit-exact, so the
+             * default output is unchanged). */
+            const double di = opt.dither_intensity / 100.0;
             for (int y = 0; y < rows; y++) {
                 for (int x = 0; x < cols; x++) {
                     size_t i = (size_t)y * cols + x;
@@ -2485,13 +2543,13 @@ int main(int argc, char **argv)
                     double err = v - q;
                     dl[i] = q;
                     if (x + 1 < cols)
-                        dl[i + 1] += err * 7.0 / 16.0;
+                        dl[i + 1] += err * 7.0 / 16.0 * di;
                     if (y + 1 < rows) {
                         if (x > 0)
-                            dl[i + cols - 1] += err * 3.0 / 16.0;
-                        dl[i + cols] += err * 5.0 / 16.0;
+                            dl[i + cols - 1] += err * 3.0 / 16.0 * di;
+                        dl[i + cols] += err * 5.0 / 16.0 * di;
                         if (x + 1 < cols)
-                            dl[i + cols + 1] += err * 1.0 / 16.0;
+                            dl[i + cols + 1] += err * 1.0 / 16.0 * di;
                     }
                 }
             }
@@ -2723,14 +2781,26 @@ int main(int argc, char **argv)
                  * precision), then invert/clamp/gamma via the shared
                  * helper — same mapping as the dithered path. Glyph
                  * channel only; emitted colors remain the exact cell
-                 * averages. */
+                 * averages. --grain perturbs the raw luma first, same
+                 * field as the dithered path. */
+                double src = sh[ci];
+                if (opt.grain > 0)
+                    src += grain_noise(&gstate, opt.grain);
                 cp = utf8_nth(ramp,
-                              glyph_idx(glyph_luma(sh[ci], opt.invert,
+                              glyph_idx(glyph_luma(src, opt.invert,
                                                    opt.gamma),
                                         ramp_len),
                               &clen);
             } else {
-                int lc = opt.invert ? 255 - al : al;
+                int raw = al;
+                if (opt.grain > 0) {
+                    raw += grain_noise(&gstate, opt.grain);
+                    if (raw < 0)
+                        raw = 0;
+                    if (raw > 255)
+                        raw = 255;
+                }
+                int lc = opt.invert ? 255 - raw : raw;
                 int idx;
                 if (opt.gamma == 1.0) {
                     idx = lc * (ramp_len - 1) / 255; /* exact, as before */

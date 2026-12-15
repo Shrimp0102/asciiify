@@ -408,4 +408,13 @@ else
     echo "skip: format checks (need python3)"
 fi
 
+# --- v1.5: dither controls (need python3) ---
+if command -v python3 >/dev/null 2>&1; then
+    BIN="$BIN" python3 test/check_dither.py >/dev/null \
+        && pass "dither controls (--dither-intensity, --grain)" \
+        || fail "dither control checks failed"
+else
+    echo "skip: dither control checks (need python3)"
+fi
+
 echo "ALL TESTS PASSED"
