@@ -67,7 +67,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-#define VERSION "1.5.0"
+#define VERSION "1.5.1"
 
 /* Refuse to decode images larger than this: stb allocates ~4 bytes per
  * pixel (plus slack) and we allocate more buffers on top, so absurd

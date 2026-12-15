@@ -193,8 +193,8 @@ program is three source files. Works on Linux, macOS, and WSL.
 install to `/usr/local/bin`:
 
 ```sh
-curl -fsSL https://github.com/Shrimp0102/asciiify/archive/refs/tags/v1.5.0.tar.gz | tar xz
-cd asciiify-1.5.0
+curl -fsSL https://github.com/Shrimp0102/asciiify/archive/refs/tags/v1.5.1.tar.gz | tar xz
+cd asciiify-1.5.1
 make
 sudo make install
 ```
@@ -210,14 +210,14 @@ repo and compile in place:
 
 ```sh
 mkdir asciiify && cd asciiify
-curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.5.0/asciiify.c
-curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.5.0/stb_image.h
-curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.5.0/stb_image_write.h
+curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.5.1/asciiify.c
+curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.5.1/stb_image.h
+curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.5.1/stb_image_write.h
 cc -O2 -std=c11 -o asciiify asciiify.c -lm
 ./asciiify photo.jpg
 ```
 
-To install a different version, swap `v1.5.0` for any tag
+To install a different version, swap `v1.5.1` for any tag
 (`git ls-remote --tags https://github.com/Shrimp0102/asciiify.git` lists
 them). The binary is ~120 KB with no runtime dependencies — copy it anywhere.
 
