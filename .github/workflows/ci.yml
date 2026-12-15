@@ -8,7 +8,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install test deps
         run: sudo apt-get update && sudo apt-get install -y ffmpeg python3-pil
       - name: Build
@@ -19,7 +19,7 @@ jobs:
   sanitizers:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install test deps
         run: sudo apt-get update && sudo apt-get install -y ffmpeg python3-pil
       - name: Build with ASan + UBSan (+ float-cast-overflow)
