@@ -94,8 +94,12 @@ if [ -f "$GEN/testsrc.png" ]; then
     $BIN -w 80 -m luma -e 0 --dither=blue "$IMG" > "$OUT/blue.txt" || fail "--dither=blue failed"
     cmp -s "$OUT/blue.txt" "$OUT/bayer.txt" && fail "blue identical to bayer"
     cmp -s "$OUT/blue.txt" "$OUT/dither.txt" && fail "blue identical to fs"
-    $BIN -w 60 --bg 30,30,40 "$IMG" > "$OUT/bg_plain.txt"
-    $BIN -w 60 --bg 30,30,40 --dither=blue "$IMG" | cmp -s - "$OUT/bg_plain.txt" && fail "dither should affect bgfill glyphs"
+    # --bg only sets the alpha-compositing color: both renders need
+    # -m bgfill, and each command's success must be checked before the
+    # glyph comparison so a renderer failure can't satisfy the difference.
+    $BIN -w 60 -m bgfill --bg 30,30,40 "$IMG" > "$OUT/bg_plain.txt" || fail "bgfill render failed"
+    $BIN -w 60 -m bgfill --bg 30,30,40 --dither=blue "$IMG" > "$OUT/bg_dither.txt" || fail "bgfill dither render failed"
+    cmp -s "$OUT/bg_plain.txt" "$OUT/bg_dither.txt" && fail "dither should affect bgfill glyphs"
     pass "blue-noise dither (distinct from fs/bayer, affects bgfill glyphs)"
 
     # v0.3: --plain glyph stream equals ANSI-stripped truecolor output
@@ -154,8 +158,8 @@ if [ -f "$GEN/testsrc.png" ]; then
 
     # color accuracy (needs python3 + PIL; skip if absent)
     if command -v python3 >/dev/null 2>&1 && python3 -c "import PIL" >/dev/null 2>&1; then
-        python3 test/check_colors.py "$IMG" 100 --edges-off >/dev/null || fail "color accuracy check"
-        python3 test/check_colors.py "$GEN/mandelbrot.png" 120 >/dev/null || fail "color accuracy check (mandelbrot)"
+        BIN="$BIN" python3 test/check_colors.py "$IMG" 100 --edges-off >/dev/null || fail "color accuracy check"
+        BIN="$BIN" python3 test/check_colors.py "$GEN/mandelbrot.png" 120 >/dev/null || fail "color accuracy check (mandelbrot)"
         pass "color accuracy (exact cell averages)"
     else
         echo "skip: color accuracy check (python3/PIL unavailable)"
@@ -204,6 +208,56 @@ if [ -f "$GEN/testsrc.png" ]; then
         [ "$NE" -gt 30 ] || fail "edge sensitivity regression: only $NE edge glyphs at default threshold (want > 30)"
         pass "edge sensitivity at default threshold (mandelbrot fixture)"
     fi
+fi
+
+# --- regression fixes (fixtures are committed; no ffmpeg needed) ---
+
+# sharpen overshoot outside [0,255] must be clamped before gamma: the
+# dithered path used to feed pow() a negative base (NaN) and cast the
+# result to int (UB, UBSan float-cast-overflow). Two-pixel black|white
+# image, two-glyph ramp, edges off: luma 0 -> ' ', luma 255 -> '#',
+# in both polarities, for every dither method.
+[ -f test/fixtures/px2.png ] || fail "px2 fixture missing"
+for d in fs bayer blue; do
+    OUT_S=$($BIN -w 2 --plain -e 0 -r ' #' --sharpen 2 --gamma 2.2 --dither=$d test/fixtures/px2.png) || fail "sharpen+gamma+dither $d render failed"
+    [ "$OUT_S" = " #" ] || fail "sharpen+gamma+dither $d glyphs: got [$OUT_S], want [ #]"
+    OUT_S=$($BIN -w 2 --plain -e 0 -i -r ' #' --sharpen 2 --gamma 2.2 --dither=$d test/fixtures/px2.png) || fail "sharpen+gamma+dither $d (invert) render failed"
+    [ "$OUT_S" = "# " ] || fail "sharpen+gamma+dither $d (invert) glyphs: got [$OUT_S], want [# ]"
+done
+pass "sharpen+gamma+dither clamp regression (fs/bayer/blue, both polarities)"
+
+# -m luma emits Rec.709 gray regardless of --perceptual (which retargets
+# glyph selection only): solid red is gray 54 with and without it.
+[ -f test/fixtures/red.png ] || fail "red fixture missing"
+RED_GRAY=$(printf '\033[38;2;54;54;54m')
+$BIN -w 4 -m luma -e 0 test/fixtures/red.png > "$OUT/red_luma.txt" || fail "luma render failed"
+grep -qF "$RED_GRAY" "$OUT/red_luma.txt" || fail "luma mode must emit gray 54 for solid red"
+$BIN -w 4 -m luma -e 0 --perceptual test/fixtures/red.png > "$OUT/red_perc.txt" || fail "perceptual luma render failed"
+grep -qF "$RED_GRAY" "$OUT/red_perc.txt" || fail "--perceptual must not change the luma SGR (still gray 54)"
+cmp -s "$OUT/red_luma.txt" "$OUT/red_perc.txt" && fail "--perceptual should still change glyph selection"
+pass "perceptual is glyph-only in -m luma (red -> gray 54 both ways)"
+
+# oversized grids must be clean errors, not truncated casts or impractical
+# allocations; -w 0 (auto width) and the one-row minimum stay intact.
+$BIN -w 40000000 test/fixtures/px2.png >/dev/null 2>&1 && fail "oversized cols should be rejected"
+$BIN -w 20000000 -a 0.0001 test/fixtures/px2.png >/dev/null 2>&1 && fail "oversized row count should be rejected"
+$BIN -w 20000000 test/fixtures/px2.png >/dev/null 2>&1 && fail "oversized grid should be rejected"
+$BIN -w 0 -e 0 test/fixtures/px2.png >/dev/null || fail "-w 0 (auto width) should still work"
+pass "grid validation (cols/rows/cells bounds, -w 0 preserved)"
+
+# stdout write failures must be reported with a nonzero status. A small
+# render stays inside the stdio buffer, so /dev/full only surfaces at the
+# final flush; a larger render fails during fwrite itself.
+if [ -c /dev/full ]; then
+    $BIN -w 2 --plain -e 0 test/fixtures/px2.png >/dev/full 2>"$OUT/full_err.txt" && fail "small render to /dev/full should fail"
+    grep -q "asciiify:" "$OUT/full_err.txt" || fail "no error message for /dev/full (small render)"
+    if [ -f "$GEN/testsrc.png" ]; then
+        $BIN -w 100 "$GEN/testsrc.png" >/dev/full 2>"$OUT/full_err_big.txt" && fail "large render to /dev/full should fail"
+        grep -q "asciiify:" "$OUT/full_err_big.txt" || fail "no error message for /dev/full (large render)"
+    fi
+    pass "stdout failure reporting (/dev/full)"
+else
+    echo "skip: /dev/full unavailable"
 fi
 
 echo "ALL TESTS PASSED"

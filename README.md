@@ -158,18 +158,58 @@ rrrrjjjffffttt////\\\\||||((((())))))))))((((|\/fjjf/\|((()))))((((||\\\\\\\\///
 xxrrrjjjjffffttt////\\\\\\\||||(((((()))))))))))(((((((()))))))((((|||\\\\\///tttfff
 ```
 
-## Build
+## Install
 
-Requires a C11 compiler and libc. Image decoding is vendored
-([stb_image](https://github.com/nothings/stb), public domain).
+Requires a C11 compiler (`cc`, `gcc`, or `clang`) and libc + libm — nothing
+else. Image decoding is vendored
+([stb_image](https://github.com/nothings/stb), public domain), so the whole
+program is two source files. Works on Linux, macOS, and WSL.
+
+**Quick install with curl** — download the latest release source, build, and
+install to `/usr/local/bin`:
 
 ```sh
+curl -fsSL https://github.com/Shrimp0102/asciiify/archive/refs/tags/v1.1.1.tar.gz | tar xz
+cd asciiify-1.1.1
+make
+sudo make install
+```
+
+No `sudo`? Install into your home directory instead (no root needed):
+
+```sh
+make install PREFIX="$HOME/.local"    # -> ~/.local/bin/asciiify
+```
+
+**Try it without cloning** — fetch the two source files straight from the
+repo and compile in place:
+
+```sh
+mkdir asciiify && cd asciiify
+curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.1.1/asciiify.c
+curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.1.1/stb_image.h
+cc -O2 -std=c11 -o asciiify asciiify.c -lm
+./asciiify photo.jpg
+```
+
+To install a different version, swap `v1.1.1` for any tag
+(`git ls-remote --tags https://github.com/Shrimp0102/asciiify.git` lists
+them). The binary is ~96 KB with no runtime dependencies — copy it anywhere.
+
+## Build from source
+
+For development, clone the repo (test suite and demo scripts included):
+
+```sh
+git clone https://github.com/Shrimp0102/asciiify.git
+cd asciiify
 make            # builds ./asciiify
 make test       # smoke tests + color-accuracy verification
 sudo make install   # optional: /usr/local/bin
 ```
 
-Or a one-liner, no Makefile:
+`make test` needs `ffmpeg` and `python3` + PIL for the full suite; those
+checks skip gracefully when absent. Or a one-liner, no Makefile:
 
 ```sh
 cc -O2 -std=c11 -o asciiify asciiify.c -lm
@@ -310,6 +350,12 @@ that *proves* color fidelity — small enough to audit, embed, or vendor.
   median extractor, braille `dots` ramp
 - `--sharpen` and `--perceptual`: glyph texture changes while emitted truecolor
   SGR colors stay bit-identical; out-of-range `--sharpen` values are rejected
+- sharpen + gamma + dither regression: overshoot outside 0–255 is clamped
+  before gamma (no NaN float-to-int casts) under fs/bayer/blue dithering,
+  run with UBSan `float-cast-overflow` in CI
+- `-m luma` emits Rec.709 gray regardless of `--perceptual` (glyph-only),
+  oversized grids are rejected cleanly, and stdout write failures
+  (`/dev/full`) exit nonzero
 - 4-way edge orientation: synthetic diagonal fixtures verify `╱`/`╲` are
   classified by gradient angle with no cross-talk
 - edge sensitivity at the default threshold: photo-fraction fixtures must
@@ -318,7 +364,9 @@ that *proves* color fidelity — small enough to audit, embed, or vendor.
   and rounding in Python, parses the emitted ANSI stream, and asserts every
   cell matches the source image's box average (currently exact, delta 0).
 
-CI builds and runs the suite on every push (GitHub Actions, ubuntu-latest).
+CI builds and runs the suite on every push (GitHub Actions, ubuntu-latest),
+including a sanitized build with AddressSanitizer, UndefinedBehaviorSanitizer,
+and float-cast-overflow checking.
 
 ## License
 

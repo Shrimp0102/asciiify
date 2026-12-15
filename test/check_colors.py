@@ -8,6 +8,7 @@ mismatch is a real bug, not tolerance fuzz. Usage:
 
 Exit 0 = colors verified, 1 = mismatch or wrong grid.
 """
+import os
 import re
 import subprocess
 import sys
@@ -78,7 +79,10 @@ def main():
     cols = int(args[1]) if len(args) > 1 else 100
 
     here = Path(__file__).resolve().parent.parent
-    binary = here / "asciiify"
+    # BIN lets the sanitized-build run exercise the same binary the suite
+    # uses (run.sh passes BIN through, e.g. "./asciiify"); resolve so a
+    # relative BIN works from any cwd.
+    binary = Path(os.environ.get("BIN") or here / "asciiify").resolve()
     cmd = [str(binary), "-w", str(cols), "-m", "truecolor"]
     if edges_off:
         cmd += ["-e", "0"]

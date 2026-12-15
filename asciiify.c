@@ -42,6 +42,7 @@
 #pragma GCC diagnostic pop
 #endif
 
+#include <errno.h>
 #include <getopt.h>
 #include <math.h>
 #include <limits.h>
@@ -59,6 +60,18 @@
  * dimensions (e.g. 16K x 16K) would otherwise OOM the machine. 64 MP
  * covers every consumer camera/phone sensor. */
 #define MAX_PIXELS 64000000
+
+/* Output-grid limits. cols comes from -w (any int) and rows follows from
+ * the image aspect; both feed allocations and the int row-buffer byte
+ * counter, so an oversized grid must be a clean error instead of an
+ * out-of-range double->int cast, a truncated rows*cols product, or an
+ * impractical allocation:
+ *  MAX_GRID_COLS: keeps rowcap = cols*64 + 128 (row-buffer capacity and
+ *                 the per-row int counter n) representable as int.
+ *  MAX_GRID_CELLS: bounds the total grid (the four int cell arrays plus
+ *                 the optional double sharpen/dither grids). */
+#define MAX_GRID_COLS ((INT_MAX - 128) / 64)
+#define MAX_GRID_CELLS (1u << 24)
 
 #define CLAMP(v) ((v) < 0 ? 0 : (v) > 255 ? 255 : (v))
 
@@ -627,6 +640,42 @@ static void cell_bounds(int cx, int cy, int cols, int rows, int w, int h,
 }
 
 /* ------------------------------------------------------------------ */
+/* Glyph luma mapping (shared by the sharpened and dithered paths)    */
+/* ------------------------------------------------------------------ */
+
+/* Map a cell's glyph luma through invert -> clamp -> gamma into the
+ * 0..255 space used for ramp indexing. The unsharp mask (--sharpen) can
+ * overshoot outside [0,255]: without the clamp, pow() receives a
+ * negative base (NaN) and casting NaN to int is undefined behavior
+ * (UBSan float-cast-overflow). Shared by the sharpened and dithered
+ * glyph paths so both map identically. */
+static double glyph_luma(double luma, int invert, double gamma)
+{
+    double l = invert ? 255.0 - luma : luma;
+    if (l < 0.0)
+        l = 0.0;
+    if (l > 255.0)
+        l = 255.0;
+    if (gamma != 1.0)
+        l = 255.0 * pow(l / 255.0, 1.0 / gamma);
+    return l;
+}
+
+/* Ramp index for a 0..255 glyph luma: the rounding the dithered and
+ * sharpened paths already used, clamped to the ramp. Callers pass finite
+ * values (glyph_luma clamps; dither offsets and FS errors stay in double
+ * range), so the float-to-int cast is defined. */
+static int glyph_idx(double l, int ramp_len)
+{
+    int idx = (int)(l * (ramp_len - 1) / 255.0 + 0.5);
+    if (idx < 0)
+        idx = 0;
+    if (idx > ramp_len - 1)
+        idx = ramp_len - 1;
+    return idx;
+}
+
+/* ------------------------------------------------------------------ */
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -962,11 +1011,42 @@ int main(int argc, char **argv)
         }
     }
 
-    /* ---- grid geometry ---- */
+    /* ---- grid geometry ----
+     * Validate before casting or allocating: rows follows from the image
+     * aspect and -w accepts any int, so an oversized grid must be a clean
+     * error rather than a double->int cast outside int range, a truncated
+     * rows*cols product, or an impractical allocation. -w 0 stays
+     * auto-width; valid inputs keep the one-row minimum. MAX_GRID_COLS
+     * keeps the row-buffer capacity (cols*64 + 128) and its int byte
+     * counter representable as int. */
     int cols = opt.cols > 0 ? opt.cols : term_cols();
-    int rows = (int)((double)cols * (double)h / (double)w / opt.aspect + 0.5);
+    if (cols > MAX_GRID_COLS) {
+        fprintf(stderr, "asciiify: --cols too large (max %d)\n",
+                MAX_GRID_COLS);
+        rc = 1;
+        goto cleanup;
+    }
+    double rows_d = (double)cols * (double)h / (double)w / opt.aspect + 0.5;
+    if (rows_d > (double)INT_MAX) {
+        fprintf(stderr,
+                "asciiify: output grid too tall: %d cols would need more "
+                "than %d rows (reduce -w or --aspect)\n",
+                cols, INT_MAX);
+        rc = 1;
+        goto cleanup;
+    }
+    int rows = (int)rows_d;
     if (rows < 1)
         rows = 1;
+    /* Checked rows*cols: the division form cannot overflow size_t, and
+     * MAX_GRID_CELLS bounds the grid allocations below. */
+    if ((size_t)rows > (size_t)MAX_GRID_CELLS / (size_t)cols) {
+        fprintf(stderr,
+                "asciiify: output grid too large: %d x %d cells (max %u)\n",
+                cols, rows, MAX_GRID_CELLS);
+        rc = 1;
+        goto cleanup;
+    }
 
     const char *ramp = opt.ramp ? opt.ramp : RAMP_CLASSIC;
     int ramp_len = utf8_count(ramp);
@@ -1096,12 +1176,12 @@ int main(int argc, char **argv)
              * the same curve as the non-dithered path (which inverts the
              * luma first, then applies gamma). Gamma on the raw luma plus
              * a post-quantization index flip produced a different midtone
-             * mapping whenever --invert and --gamma met --dither. */
-            double base = sh ? sh[i] : (double)cell_l[i];
-            double l = opt.invert ? 255.0 - base : base;
-            if (opt.gamma != 1.0)
-                l = 255.0 * pow(l / 255.0, 1.0 / opt.gamma);
-            dl[i] = l;
+             * mapping whenever --invert and --gamma met --dither. The
+             * shared helper also clamps into 0..255: sharpen overshoot
+             * outside that range would otherwise reach pow() as a
+             * negative base (NaN) and the int casts below as UB. */
+            dl[i] = glyph_luma(sh ? sh[i] : (double)cell_l[i], opt.invert,
+                               opt.gamma);
         }
         if (opt.dither >= 2) {
             /* Ordered dithering (Bayer or blue-noise 8x8 matrix): shift
@@ -1275,30 +1355,22 @@ int main(int argc, char **argv)
                 /* dithered: dl holds the (inverted, gamma-adjusted)
                  * dithered luma; re-derive the glyph index with rounding
                  * (fs levels round-trip exactly; Bayer offsets shift
-                 * cells across ramp boundaries) */
-                int idx = (int)(dl[ci] * (ramp_len - 1) / 255.0 + 0.5);
-                if (idx < 0)
-                    idx = 0;
-                if (idx > ramp_len - 1)
-                    idx = ramp_len - 1;
-                cp = utf8_nth(ramp, idx, &clen);
+                 * cells across ramp boundaries). dl values are finite —
+                 * glyph_luma clamped them at init and dither offsets and
+                 * FS errors stay in double range — so the cast is
+                 * defined. */
+                cp = utf8_nth(ramp, glyph_idx(dl[ci], ramp_len), &clen);
             } else if (sh) {
-                /* --sharpen: unsharp-masked glyph luma (double precision),
-                 * then invert/gamma as usual. Glyph channel only; emitted
-                 * colors remain the exact cell averages. */
-                double l = opt.invert ? 255.0 - sh[ci] : sh[ci];
-                if (l < 0.0) l = 0.0;
-                if (l > 255.0) l = 255.0;
-                int idx;
-                if (opt.gamma == 1.0) {
-                    idx = (int)(l * (ramp_len - 1) / 255.0 + 0.5);
-                } else {
-                    double t = pow(l / 255.0, 1.0 / opt.gamma);
-                    idx = (int)(t * (ramp_len - 1) + 0.5);
-                }
-                if (idx < 0) idx = 0;
-                if (idx > ramp_len - 1) idx = ramp_len - 1;
-                cp = utf8_nth(ramp, idx, &clen);
+                /* --sharpen: unsharp-masked glyph luma (double
+                 * precision), then invert/clamp/gamma via the shared
+                 * helper — same mapping as the dithered path. Glyph
+                 * channel only; emitted colors remain the exact cell
+                 * averages. */
+                cp = utf8_nth(ramp,
+                              glyph_idx(glyph_luma(sh[ci], opt.invert,
+                                                   opt.gamma),
+                                        ramp_len),
+                              &clen);
             } else {
                 int lc = opt.invert ? 255 - al : al;
                 int idx;
@@ -1317,19 +1389,25 @@ int main(int argc, char **argv)
 
             /* color emission, diff-tracked */
             switch (opt.mode) {
-            case MODE_LUMA:
-                if (al != p_fr) {
+            case MODE_LUMA: {
+                /* Rec.709 gray of the cell color — deliberately NOT
+                 * cell_l: --perceptual retargets glyph selection (CIE
+                 * L*) only and must not leak into the emitted SGR. Solid
+                 * red emits gray 54 with or without --perceptual. */
+                int gl = (2126 * ar + 7152 * ag + 722 * ab) / 10000;
+                if (gl != p_fr) {
                     n += ap_str(rowbuf + n, "\x1b[38;2;");
-                    n += ap_u(rowbuf + n, (unsigned)al);
+                    n += ap_u(rowbuf + n, (unsigned)gl);
                     rowbuf[n++] = ';';
-                    n += ap_u(rowbuf + n, (unsigned)al);
+                    n += ap_u(rowbuf + n, (unsigned)gl);
                     rowbuf[n++] = ';';
-                    n += ap_u(rowbuf + n, (unsigned)al);
+                    n += ap_u(rowbuf + n, (unsigned)gl);
                     rowbuf[n++] = 'm';
-                    p_fr = al;
+                    p_fr = gl;
                     sgr_used = 1;
                 }
                 break;
+            }
             case MODE_256: {
                 int q = xterm256_quantize(ar, ag, ab);
                 if (q != p_q) {
@@ -1402,7 +1480,21 @@ int main(int argc, char **argv)
             rowbuf[n++] = 'm';
         }
         rowbuf[n++] = '\n';
-        fwrite(rowbuf, 1, (size_t)n, stdout);
+        if (fwrite(rowbuf, 1, (size_t)n, stdout) != (size_t)n) {
+            fprintf(stderr, "asciiify: cannot write to stdout: %s\n",
+                    strerror(errno));
+            rc = 1;
+            goto cleanup;
+        }
+    }
+    /* Small renders can stay entirely in the stdio buffer, so a failed
+     * destination (e.g. /dev/full) may only surface here, at the final
+     * flush — check it rather than exiting 0 on a lost output. */
+    if (fflush(stdout) != 0) {
+        fprintf(stderr, "asciiify: cannot flush stdout: %s\n",
+                strerror(errno));
+        rc = 1;
+        goto cleanup;
     }
 
 cleanup:
