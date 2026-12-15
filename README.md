@@ -38,8 +38,14 @@ directional block glyphs.*
   libc + libm, single pass over the image. A 4K frame renders in ~0.3 s.
 - **Aspect-correct geometry.** Accounts for terminal glyphs being ~2:1
   (tunable with `--aspect`).
-- **Five output modes** — truecolor, background-fill, xterm-256, luma, and
-  two-color half-block (`▀` with independent fg/bg per cell).
+- **Six output modes** — truecolor, background-fill, xterm-256, luma,
+  two-color half-block (`▀` with independent fg/bg per cell), and braille
+  (U+2800 dots, 2×4 sub-cell thresholding).
+- **Terminal graphics protocols.** `--protocol kitty|iterm|sixel|auto`
+  emits the image itself over the terminal's graphics protocol — pixel-exact
+  rendering, no glyph approximation. PNGs pass through byte-identical (kitty);
+  anything else is re-encoded. `auto` detects the terminal from the
+  environment and falls back to symbol rendering everywhere else.
 - **Terminal color policy.** `--color auto|always|never` decouples color
   emission from mode: `auto` probes the terminal (TTY, `NO_COLOR`, `TERM`,
   `COLORTERM`) and downgrades truecolor → xterm-256 → plain text as needed;
@@ -177,8 +183,8 @@ program is two source files. Works on Linux, macOS, and WSL.
 install to `/usr/local/bin`:
 
 ```sh
-curl -fsSL https://github.com/Shrimp0102/asciiify/archive/refs/tags/v1.2.0.tar.gz | tar xz
-cd asciiify-1.2.0
+curl -fsSL https://github.com/Shrimp0102/asciiify/archive/refs/tags/v1.3.0.tar.gz | tar xz
+cd asciiify-1.3.0
 make
 sudo make install
 ```
@@ -194,13 +200,13 @@ repo and compile in place:
 
 ```sh
 mkdir asciiify && cd asciiify
-curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.2.0/asciiify.c
-curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.2.0/stb_image.h
+curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.3.0/asciiify.c
+curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.3.0/stb_image.h
 cc -O2 -std=c11 -o asciiify asciiify.c -lm
 ./asciiify photo.jpg
 ```
 
-To install a different version, swap `v1.2.0` for any tag
+To install a different version, swap `v1.3.0` for any tag
 (`git ls-remote --tags https://github.com/Shrimp0102/asciiify.git` lists
 them). The binary is ~96 KB with no runtime dependencies — copy it anywhere.
 
@@ -235,7 +241,7 @@ asciiify [options] -          # read image from stdin
 | `-w, --cols N` | output width in columns | terminal width (100 if piped) |
 | `-a, --aspect R` | cell height : width ratio | `2.0` |
 | `-e, --edges N` | edge threshold, 0–255 (0 disables) | `64` |
-| `-m, --mode MODE` | `truecolor` \| `bgfill` \| `256` \| `luma` \| `halfblock` | `truecolor` |
+| `-m, --mode MODE` | `truecolor` \| `bgfill` \| `256` \| `luma` \| `halfblock` \| `braille` | `truecolor` |
 | `-r, --ramp RAMP` | `classic` \| `blocks` \| `simple` \| `dots` \| custom string | `classic` |
 | `-d, --dither[=fs\|bayer\|blue]` | dithering: Floyd–Steinberg (default), Bayer ordered, or blue noise | off |
 | `-i, --invert` | invert the luminance mapping | off |
@@ -250,6 +256,7 @@ asciiify [options] -          # read image from stdin
 | `--plain` | plain text: glyphs only, no ANSI escapes | off |
 | `--color POLICY` | `auto` \| `always` \| `never` — ANSI color policy (see [Terminal color support](#terminal-color-support)) | historical: SGR per `--mode`, even when piped |
 | `--preset NAME` | `small` — adaptive edge threshold for 40–80 column output (glyphs only; colors unchanged) | off |
+| `--protocol P` | `auto` \| `kitty` \| `iterm` \| `sixel` \| `symbols` — terminal graphics protocol (see [Graphics protocols](#graphics-protocols)); bypasses symbol rendering | `symbols` |
 
 Examples:
 
@@ -268,7 +275,10 @@ asciiify --perceptual photo.jpg        # CIE L* ramp indexing, even dark midtone
 asciiify --plain -w 200 photo.jpg > ascii.txt   # no ANSI, safe for pipes/diffs
 asciiify --color auto photo.jpg        # adapt color to the terminal
 asciiify -m halfblock photo.png        # two colors per cell, max fidelity
+asciiify -m braille photo.png         # U+2800 dots, 2x4 sub-cell detail
 asciiify --preset small -w 60 icon.png # readable at small sizes
+asciiify --protocol auto photo.png    # pixel-exact on kitty/iterm/sixel
+asciiify --protocol sixel -w 80 logo.png
 ffmpeg -i video.mp4 -frames:v 1 -f image2 - | asciiify -
 ```
 
@@ -298,6 +308,32 @@ Ramps are ordered dark → light. A custom ramp is any string of glyphs, e.g.
   are skipped. Odd cell heights give the extra row to the top half; 1-row
   cells reuse the top color for the background. Under xterm-256 both halves
   quantize independently.
+- **`braille`** — every cell is a U+2800 braille glyph: the cell is divided
+  into a 2×4 grid of sub-cells, each thresholded against the cell's average
+  luma (or inverted with `--invert`), and the eight bits select dots from the
+  braille code point. The cell's average color is the glyph foreground. No
+  edge pass, dithering, or sharpening — those operate on the symbol grid, so
+  they're bypassed; `--plain`, `--color`, and `--invert` all apply. Highest
+  spatial resolution of the symbol modes on fonts with braille glyphs.
+
+## Graphics protocols
+
+`--protocol` skips symbol rendering entirely and sends the *image* to the
+terminal over its graphics protocol — pixel-exact, no glyph approximation:
+
+| Protocol | Mechanism | Notes |
+| --- | --- | --- |
+| `kitty` | Kitty graphics protocol (APC `ESC_G`) | PNG sources pass through **byte-identical**; large images are chunked (4096 B base64 per APC, `m=1`/`m=0` flags) |
+| `iterm` | iTerm2 inline images (OSC 1337) | single base64 blob, BEL-terminated |
+| `sixel` | DEC Sixel | quantized to xterm-256 (delta-E nearest), palette defs emitted per stream; raster capped at 2048 cols / 16 MP |
+| `symbols` | normal glyph rendering | explicit fallback |
+| `auto` | detect, else `symbols` | `KITTY_WINDOW_ID`/`TERM=xterm-*kitty` → kitty; `TERM_PROGRAM`/`LC_TERMINAL` = iTerm → iterm; `TERM` containing `sixel` → sixel; otherwise symbol rendering with a note on stderr |
+
+Non-PNG inputs (JPEG, BMP, …) are re-encoded to PNG in memory for kitty and
+iterm. Protocol output ignores `-m`/`-r`/`-e`/`-d`/`--sharpen` (no symbol
+grid exists); `-w` sets the target width for sixel and aspect correction.
+Terminals that don't understand the sequence just ignore it — `auto` is the
+safe default for scripts and pipes.
 
 ## Terminal color support
 
@@ -324,6 +360,10 @@ glyphs-only.
   glyph ink on top.
 - **Maximum color fidelity per character** → `halfblock`. Two exact colors
   per cell; best for photos/icons on truecolor terminals, largest output.
+- **Maximum detail per character** → `braille`. Eight thresholded sub-cells
+  per glyph; best structure readability on braille-capable fonts.
+- **Pixel-exact, no approximation** → `--protocol auto` on a kitty/iTerm2/
+  sixel terminal; symbol rendering everywhere else.
 - **No truecolor terminal** → `-m 256`, or `--color auto` from any mode.
 - **Pipes, files, diffs** → `--color auto` (plain when piped) or `--plain`.
 - **Small output (40–80 cols) where structure matters** → add
@@ -407,8 +447,9 @@ python3 scripts/benchmark.py            # chafa/jp2a optional; skipped if absent
 Headline (80 columns, 5 reps, min elapsed): asciiify renders 1.5–7× faster
 than chafa at matched grids with ~25% lower peak RSS, and its diff-tracked
 SGR output is smaller than chafa's full-color output on every fixture.
-chafa leads on 256-color compactness and feature breadth (animation, more
-formats); asciiify leads on speed, color fidelity guarantees, and footprint.
+chafa leads on 256-color compactness and animation; asciiify matches or
+leads on speed, color fidelity guarantees, footprint, graphics protocols
+(kitty/iTerm2/sixel), and braille output.
 
 ## Tests
 
@@ -443,6 +484,15 @@ formats); asciiify leads on speed, color fidelity guarantees, and footprint.
 - `halfblock`: hand-checkable 2×2 fixture verifies fg=red/bg=blue U+2580
   exactly; odd heights, 1×1 inputs, `--bg` compositing, xterm-256 downgrade,
   and the glyphs-only `--color never` fallback
+- `braille`: every glyph in U+2800..U+28FF, gradient dot-density ordering,
+  `--invert` polarity flip, `--color never` keeps glyphs while stripping
+  ANSI, and `-e`/`-d`/`--sharpen` provably bypassed (byte-identical output)
+- graphics protocols: kitty PNG passthrough byte-identical + multi-chunk
+  framing (4096 B, `m` flags, base64 round-trip), iTerm2 size header +
+  payload, sixel decoded end-to-end by an independent DEC SCS decoder
+  (solid-color pens, xterm-256 palette formula), `auto` detection matrix
+  (kitty/iTerm env vars, symbol fallback + stderr note), sixel raster cap,
+  and symbol-option bypass
 - **color accuracy**: `test/check_colors.py` re-implements the cell geometry
   and rounding in Python, parses the emitted ANSI stream, and asserts every
   cell matches the source image's box average (currently exact, delta 0).

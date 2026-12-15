@@ -42,6 +42,20 @@
 #pragma GCC diagnostic pop
 #endif
 
+/* stb_image_write — PNG re-encode for --protocol kitty/iterm when the
+ * input is not already a PNG (stb_image_write.h v1.19, public domain). */
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wreturn-local-addr"
+#endif
+#define STB_IMAGE_WRITE_STATIC
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "stb_image_write.h"
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+
 #include <errno.h>
 #include <getopt.h>
 #include <math.h>
@@ -53,7 +67,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-#define VERSION "1.2.0"
+#define VERSION "1.3.0"
 
 /* Refuse to decode images larger than this: stb allocates ~4 bytes per
  * pixel (plus slack) and we allocate more buffers on top, so absurd
@@ -110,10 +124,15 @@ static const char *EDGE_BACK = "\xe2\x95\xb2";  /* U+2572 */
 /* ------------------------------------------------------------------ */
 
 enum { MODE_TRUECOLOR = 0, MODE_BGFILL, MODE_256, MODE_LUMA, MODE_PLAIN,
-       MODE_HALF };
+       MODE_HALF, MODE_BRAILLE };
+/* --protocol targets. PROTO_AUTO detects kitty/iterm from the
+ * environment and falls back to symbol rendering; sixel is
+ * explicit-only (no reliable terminfo signal for it on modern
+ * terminals — foot/kitty do not advertise it in terminfo). */
+enum { PROTO_NONE = 0, PROTO_AUTO, PROTO_KITTY, PROTO_ITERM, PROTO_SIXEL };
 enum { OPT_BRIGHTNESS = 256, OPT_CONTRAST, OPT_SATURATION, OPT_BG,
        OPT_EXTRACTOR, OPT_PLAIN, OPT_SHARPEN, OPT_PERCEPTUAL, OPT_COLOR,
-       OPT_PRESET };
+       OPT_PRESET, OPT_PROTOCOL };
 
 /* --color policy. COLOR_UNSET (flag omitted) keeps the historical
  * behavior: SGR is emitted per --mode regardless of TTY/NO_COLOR, so
@@ -127,6 +146,8 @@ typedef struct {
     double aspect;    /* cell height : cell width ratio               */
     int edge_thresh;  /* 0..255; 0 disables edge overlay              */
     int mode;         /* MODE_*                                       */
+    int protocol;     /* PROTO_* — graphics protocol output; bypasses  */
+                      /* the symbol pipeline (see render_protocol)     */
     const char *ramp; /* UTF-8 ramp string, dark -> light            */
     int invert;       /* invert the luminance -> glyph mapping        */
     int dither;      /* 0=off, 1=FS, 2=Bayer, 3=blue noise */
@@ -158,7 +179,7 @@ static void usage(FILE *out)
         "  -e, --edges N      edge threshold 0-255, 0 disables\n"
         "                     (default: 64)\n"
         "  -m, --mode MODE    truecolor (default) | bgfill | 256 | luma |\n"
-        "                     halfblock\n"
+        "                     halfblock | braille\n"
         "  -r, --ramp RAMP    glyph ramp, dark to light:\n"
         "                     classic (default) | blocks | simple | dots |\n"
         "                     <string>\n"
@@ -188,6 +209,18 @@ static void usage(FILE *out)
         "                     strong-edge bypass) keeps thin lines and faint\n"
         "                     structure visible; colors are untouched\n"
         "      --plain          plain text: glyphs only, no ANSI\n"
+        "      --protocol P     render with a terminal graphics protocol\n"
+        "                     instead of symbols (bypasses the symbol\n"
+        "                     pipeline; symbol options are ignored):\n"
+        "                       kitty | iterm | sixel | auto\n"
+        "                     kitty/iterm send the image as PNG data\n"
+        "                     (input PNGs pass through byte-identical;\n"
+        "                     others are re-encoded); sixel renders a\n"
+        "                     quantized 8x16-px-per-cell raster with the\n"
+        "                     xterm-256 palette. auto: detect kitty/iterm\n"
+        "                     from the environment (KITTY_WINDOW_ID,\n"
+        "                     TERM, TERM_PROGRAM/LC_TERMINAL), else fall\n"
+        "                     back to symbols; sixel is explicit-only.\n"
         "  -h, --help         show this help\n"
         "  -V, --version      show version\n",
         VERSION);
@@ -433,6 +466,26 @@ static int xterm256_quantize(int r, int g, int b)
         }
     }
     return best;
+}
+
+/* Inverse of the xterm256_quantize palette: the RGB of an xterm-256
+ * index (16..231 = 6x6x6 cube levels, 232..255 = grayscale ramp). Used
+ * by the sixel encoder to emit palette definitions. The quantizer
+ * never returns 0..15 (it starts at 16), so those map to black. */
+static void xterm256_rgb(int idx, int *r, int *g, int *b)
+{
+    static const int levels[6] = { 0, 95, 135, 175, 215, 255 };
+    if (idx < 16) {
+        *r = *g = *b = 0;
+    } else if (idx < 232) {
+        int v = idx - 16;
+        *r = levels[v / 36];
+        *g = levels[(v / 6) % 6];
+        *b = levels[v % 6];
+    } else {
+        int v = 8 + 10 * (idx - 232);
+        *r = *g = *b = v;
+    }
 }
 
 /* Lower median of a 256-bin histogram: the first value whose cumulative
@@ -739,6 +792,397 @@ static inline double weber_factor(int range)
 }
 
 /* ------------------------------------------------------------------ */
+/* Graphics protocols (--protocol) and braille mode                   */
+/* ------------------------------------------------------------------ */
+
+/* Environment detection for --protocol auto. Kitty sets
+ * KITTY_WINDOW_ID (and TERM=xterm-kitty); iTerm2 sets TERM_PROGRAM
+ * (and LC_TERMINAL) to iTerm.app. Sixel has no reliable env/terminfo
+ * signal on modern terminals (foot/kitty do not advertise Sn/Rs), so
+ * it stays explicit-only. */
+static int detect_protocol(void)
+{
+    const char *ktw = getenv("KITTY_WINDOW_ID");
+    if (ktw && *ktw)
+        return PROTO_KITTY;
+    const char *term = getenv("TERM");
+    if (term && !strcmp(term, "xterm-kitty"))
+        return PROTO_KITTY;
+    const char *tp = getenv("TERM_PROGRAM");
+    if (tp && !strcmp(tp, "iTerm.app"))
+        return PROTO_ITERM;
+    const char *lc = getenv("LC_TERMINAL");
+    if (lc && !strcmp(lc, "iTerm.app"))
+        return PROTO_ITERM;
+    return PROTO_NONE;
+}
+
+/* Write n bytes to stdout, reporting a failed destination once. */
+static int prot_write(const void *p, size_t n)
+{
+    if (fwrite(p, 1, n, stdout) != n) {
+        fprintf(stderr, "asciiify: cannot write to stdout: %s\n",
+                strerror(errno));
+        return 1;
+    }
+    return 0;
+}
+
+/* Base64 encode (RFC 4648, padded) into out; returns the length. The
+ * caller must allocate 4 * ((len + 2) / 3) + 1 bytes. */
+static size_t b64_encode(const unsigned char *in, size_t len, char *out)
+{
+    static const char T[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t i = 0, o = 0;
+    while (i + 3 <= len) {
+        unsigned v = ((unsigned)in[i] << 16) | ((unsigned)in[i + 1] << 8) |
+                     in[i + 2];
+        out[o++] = T[(v >> 18) & 63];
+        out[o++] = T[(v >> 12) & 63];
+        out[o++] = T[(v >> 6) & 63];
+        out[o++] = T[v & 63];
+        i += 3;
+    }
+    size_t rem = len - i;
+    if (rem == 1) {
+        unsigned v = (unsigned)in[i] << 16;
+        out[o++] = T[(v >> 18) & 63];
+        out[o++] = T[(v >> 12) & 63];
+        out[o++] = '=';
+        out[o++] = '=';
+    } else if (rem == 2) {
+        unsigned v = ((unsigned)in[i] << 16) | ((unsigned)in[i + 1] << 8);
+        out[o++] = T[(v >> 18) & 63];
+        out[o++] = T[(v >> 12) & 63];
+        out[o++] = T[(v >> 6) & 63];
+        out[o++] = '=';
+    }
+    out[o] = '\0';
+    return o;
+}
+
+/* Kitty graphics protocol: transmit + display a PNG. The data is
+ * base64'd and chunked at 4096 chars (a multiple of 4, per protocol);
+ * only the first escape carries the full control codes — continuations
+ * just carry the "more chunks follow" flag (m=1) until the last one
+ * (m=0). q=2 keeps the terminal from sending any response. */
+static int emit_kitty(const unsigned char *png, size_t len)
+{
+    size_t b64len = 4 * ((len + 2) / 3);
+    char *b64 = malloc(b64len + 1);
+    if (!b64) {
+        fprintf(stderr, "asciiify: out of memory\n");
+        return 1;
+    }
+    b64_encode(png, len, b64);
+    size_t off = 0;
+    int first = 1;
+    int rc = 0;
+    while (off < b64len && !rc) {
+        size_t take = b64len - off > 4096 ? 4096 : b64len - off;
+        int eof = (off + take >= b64len);
+        if (first) {
+            rc = prot_write("\x1b_Ga=T,f=100,q=2,", 17);
+            first = 0;
+        } else {
+            /* every chunk is a full APC sequence: ESC _ G ... ST */
+            rc = prot_write("\x1b_G", 3);
+        }
+        char mseq[5] = { 'm', '=', eof ? '0' : '1', ';', '\0' };
+        if (!rc)
+            rc = prot_write(mseq, 4);
+        if (!rc)
+            rc = prot_write(b64 + off, take);
+        if (!rc)
+            rc = prot_write("\x1b\\", 2);
+        off += take;
+    }
+    free(b64);
+    return rc;
+}
+
+/* iTerm2 inline image protocol: one OSC 1337 escape carrying the whole
+ * base64 payload (iTerm2 has no 4 KB chunk limit like kitty). size= is
+ * the raw byte count, which lets iTerm2 preallocate. */
+static int emit_iterm(const unsigned char *png, size_t len)
+{
+    size_t b64len = 4 * ((len + 2) / 3);
+    char *b64 = malloc(b64len + 1);
+    char hdr[64];
+    if (!b64) {
+        fprintf(stderr, "asciiify: out of memory\n");
+        return 1;
+    }
+    b64_encode(png, len, b64);
+    int hn = snprintf(hdr, sizeof hdr,
+                      "\x1b]1337;File=inline=1;size=%lu:", (unsigned long)len);
+    if (hn < 0 || (size_t)hn >= sizeof hdr) {
+        fprintf(stderr, "asciiify: image too large for inline header\n");
+        free(b64);
+        return 1;
+    }
+    int rc = prot_write(hdr, (size_t)hn);
+    if (!rc)
+        rc = prot_write(b64, b64len);
+    if (!rc)
+        rc = prot_write("\x07", 1);
+    free(b64);
+    return rc;
+}
+
+/* Sixel (DEC SCS raster graphics). The preprocessed image is
+ * box-averaged onto an 8x16-px-per-cell raster — matching the
+ * terminal's assumed cell size, so the picture lands on exactly the
+ * cols x rows grid — quantized with the same xterm-256 quantizer the
+ * symbol modes use, then encoded band-major per DEC semantics: six
+ * pixel rows per band, one pen pass per color per band, '$' between
+ * passes, '-' between bands, '!' run-length for repeated columns.
+ * This is the standard stream any sixel-capable terminal decodes. */
+static int emit_sixel(const unsigned char *rgba, int w, int h, int cols,
+                      int rows)
+{
+    int W = cols * 8, H = rows * 16;
+    int bands = (H + 5) / 6;
+    unsigned char *raster = malloc((size_t)W * (size_t)H);
+    if (!raster) {
+        fprintf(stderr, "asciiify: out of memory\n");
+        return 1;
+    }
+    for (int ty = 0; ty < H; ty++) {
+        for (int tx = 0; tx < W; tx++) {
+            int px0, py0, px1, py1;
+            cell_bounds(tx, ty, W, H, w, h, &px0, &py0, &px1, &py1);
+            unsigned long sr = 0, sg = 0, sb = 0;
+            for (int y = py0; y < py1; y++) {
+                const unsigned char *rp = rgba + (size_t)y * w * 4;
+                for (int x = px0; x < px1; x++) {
+                    sr += rp[4 * x];
+                    sg += rp[4 * x + 1];
+                    sb += rp[4 * x + 2];
+                }
+            }
+            unsigned long cnt = (unsigned long)(px1 - px0) *
+                                (unsigned long)(py1 - py0);
+            raster[(size_t)ty * W + tx] =
+                (unsigned char)xterm256_quantize(
+                    (int)((sr + cnt / 2) / cnt), (int)((sg + cnt / 2) / cnt),
+                    (int)((sb + cnt / 2) / cnt));
+        }
+    }
+    /* Palette: every xterm-256 index used anywhere in the raster. */
+    unsigned char used[32] = { 0 };
+    for (size_t i = 0; i < (size_t)W * (size_t)H; i++)
+        used[raster[i] >> 3] |= (unsigned char)(1 << (raster[i] & 7));
+    /* Exact output bound: count the pens used per band up front. One
+     * pen pass costs at most W literal chars + a short '#pen' header;
+     * the 2W+8 slack also covers '!' run encodings and separators. */
+    int *band_pens = calloc((size_t)bands, sizeof(int));
+    unsigned char *band_seen = calloc((size_t)bands * 32, 1);
+    if (!band_pens || !band_seen) {
+        fprintf(stderr, "asciiify: out of memory\n");
+        free(raster);
+        free(band_pens);
+        free(band_seen);
+        return 1;
+    }
+    for (int y = 0; y < H; y++) {
+        int b = y / 6;
+        for (int x = 0; x < W; x++) {
+            unsigned p = raster[(size_t)y * W + x];
+            if (!(band_seen[(size_t)b * 32 + (p >> 3)] & (1 << (p & 7)))) {
+                band_seen[(size_t)b * 32 + (p >> 3)] |=
+                    (unsigned char)(1 << (p & 7));
+                band_pens[b]++;
+            }
+        }
+    }
+    size_t cap = 4096;
+    for (int b = 0; b < bands; b++)
+        cap += (size_t)band_pens[b] * ((size_t)W * 2 + 8) + 8;
+    char *buf = malloc(cap);
+    unsigned char *pattern = malloc((size_t)W);
+    if (!buf || !pattern) {
+        fprintf(stderr, "asciiify: out of memory\n");
+        free(raster);
+        free(band_pens);
+        free(band_seen);
+        free(buf);
+        free(pattern);
+        return 1;
+    }
+    size_t n = 0;
+    /* Hide cursor, open DCS, sixel raster header "px;py;width;height */
+    memcpy(buf + n, "\x1b[?25l\x1bP0;1;0q\"1;1;", 19);
+    n += 19;
+    n += (size_t)ap_u(buf + n, (unsigned)W);
+    buf[n++] = ';';
+    n += (size_t)ap_u(buf + n, (unsigned)H);
+    for (int pen = 0; pen < 256; pen++) {
+        if (!(used[pen >> 3] & (1 << (pen & 7))))
+            continue;
+        int r, g, b;
+        xterm256_rgb(pen, &r, &g, &b);
+        buf[n++] = '#';
+        n += (size_t)ap_u(buf + n, (unsigned)pen);
+        n += (size_t)ap_str(buf + n, ";2;");
+        n += (size_t)ap_u(buf + n, (unsigned)((r * 100 + 127) / 255));
+        buf[n++] = ';';
+        n += (size_t)ap_u(buf + n, (unsigned)((g * 100 + 127) / 255));
+        buf[n++] = ';';
+        n += (size_t)ap_u(buf + n, (unsigned)((b * 100 + 127) / 255));
+    }
+    for (int b = 0; b < bands; b++) {
+        int y0 = b * 6, y1 = y0 + 6;
+        if (y1 > H)
+            y1 = H;
+        int first_pen = 1;
+        for (int pen = 0; pen < 256; pen++) {
+            if (!(band_seen[(size_t)b * 32 + (pen >> 3)] & (1 << (pen & 7))))
+                continue;
+            for (int x = 0; x < W; x++) {
+                unsigned char pb = 0;
+                for (int y = y0; y < y1; y++)
+                    if (raster[(size_t)y * W + x] == (unsigned char)pen)
+                        pb |= (unsigned char)(1 << (y - y0));
+                pattern[x] = pb;
+            }
+            if (!first_pen)
+                buf[n++] = '$'; /* CR: next pen pass, same band */
+            first_pen = 0;
+            buf[n++] = '#';
+            n += (size_t)ap_u(buf + n, (unsigned)pen);
+            int x = 0;
+            while (x < W) {
+                unsigned char v = pattern[x];
+                int total = 1;
+                while (x + total < W && pattern[x + total] == v)
+                    total++;
+                char chr = (char)(0x3F + v);
+                if (total < 4) {
+                    memset(buf + n, chr, (size_t)total);
+                    n += (size_t)total;
+                } else {
+                    buf[n++] = '!';
+                    int rem = total;
+                    while (rem > 0) {
+                        int cnt = rem > 255 ? 255 : rem;
+                        n += (size_t)ap_u(buf + n, (unsigned)cnt);
+                        buf[n++] = chr;
+                        rem -= cnt;
+                    }
+                }
+                x += total;
+            }
+        }
+        if (b < bands - 1)
+            buf[n++] = '-'; /* GNL: advance to the next band */
+    }
+    /* String terminator, newline, restore cursor. */
+    memcpy(buf + n, "\x1b\\\n\x1b[?25h", 9);
+    n += 9;
+    int rc = prot_write(buf, n);
+    free(raster);
+    free(band_pens);
+    free(band_seen);
+    free(buf);
+    free(pattern);
+    return rc;
+}
+
+/* Dispatch --protocol output. kitty/iterm send PNG data: input PNGs
+ * pass through byte-identical (png_pass), anything else — or an
+ * EXIF-rotated JPEG — is re-encoded from the decoded pixels. sixel
+ * renders the preprocessed RGBA onto the cols x rows cell grid.
+ * Symbol options are ignored here. */
+static int render_protocol(int proto, const unsigned char *rgba, int w,
+                           int h, const unsigned char *png_pass,
+                           size_t png_pass_len, int cols, int rows)
+{
+    if (proto == PROTO_KITTY || proto == PROTO_ITERM) {
+        const unsigned char *png = png_pass;
+        size_t png_len = png_pass_len;
+        unsigned char *enc = NULL;
+        int enc_len = 0;
+        if (!png) {
+            png = stbi_write_png_to_mem(rgba, (ptrdiff_t)w * 4, w, h, 4,
+                                        &enc_len);
+            if (!png) {
+                fprintf(stderr, "asciiify: PNG re-encode failed\n");
+                return 1;
+            }
+            enc = (unsigned char *)png; /* stb_image_write malloc'd it */
+            png_len = (size_t)enc_len;
+        }
+        int rc = (proto == PROTO_KITTY) ? emit_kitty(png, png_len)
+                                        : emit_iterm(png, png_len);
+        free(enc);
+        return rc;
+    }
+    /* sixel: guard the raster size before allocating (cols*8 wide,
+     * rows*16 tall; the 16 MP cap keeps the quantize loop and buffers
+     * reasonable — reduce -w for more). */
+    if (cols > 2048 || (double)cols * 8.0 * (double)rows * 16.0 > 16.0e6) {
+        fprintf(stderr,
+                "asciiify: sixel raster too large: %d cols x %d rows "
+                "(max 2048 cols / 16 MP; reduce -w)\n",
+                cols, rows);
+        return 1;
+    }
+    return emit_sixel(rgba, w, h, cols, rows);
+}
+
+/* Braille dot bits for one cell: the cell splits into a 2-wide by
+ * 4-tall grid of sub-cells, each box-averaged to a Rec.709 luma, run
+ * through the same invert/gamma curve as the ramp modes (glyph_luma),
+ * and thresholded at mid-gray. Bright sub-cells become dots (light
+ * foreground on the terminal's dark background). Dot order per the
+ * Unicode braille pattern: left column rows top->bottom = dots 1,2,3,7
+ * (bits 0x01, 0x02, 0x04, 0x40), right column = dots 4,5,6,8 (bits
+ * 0x08, 0x10, 0x20, 0x80). Sub-cell splits use integer rounding, so
+ * tiny cells degrade gracefully (a 1-px cell maps every sub-cell onto
+ * that pixel; a 2-row cell doubles the top rows). */
+static unsigned braille_bits(const unsigned char *rgba, int w, int px0,
+                             int py0, int px1, int py1, int invert,
+                             double gamma)
+{
+    static const unsigned DOTBIT[4][2] = {
+        { 0x01, 0x08 }, { 0x02, 0x10 }, { 0x04, 0x20 }, { 0x40, 0x80 }
+    };
+    int cw = px1 - px0, ch = py1 - py0;
+    unsigned bits = 0;
+    for (int r = 0; r < 4; r++) {
+        int y0 = py0 + (int)((long long)r * ch / 4);
+        int y1 = py0 + (int)((long long)(r + 1) * ch / 4);
+        if (y1 <= y0)
+            y1 = y0 + 1;
+        if (y1 > py1)
+            y1 = py1;
+        for (int c = 0; c < 2; c++) {
+            int x0 = px0 + (int)((long long)c * cw / 2);
+            int x1 = px0 + (int)((long long)(c + 1) * cw / 2);
+            if (x1 <= x0)
+                x1 = x0 + 1;
+            if (x1 > px1)
+                x1 = px1;
+            unsigned long s = 0;
+            for (int y = y0; y < y1; y++) {
+                const unsigned char *rp = rgba + (size_t)y * w * 4;
+                for (int x = x0; x < x1; x++)
+                    s += (2126u * rp[4 * x] + 7152u * rp[4 * x + 1] +
+                          722u * rp[4 * x + 2]) / 10000u;
+            }
+            unsigned long cnt = (unsigned long)(y1 - y0) *
+                                (unsigned long)(x1 - x0);
+            int lv = (int)((s + cnt / 2) / cnt);
+            if (glyph_luma((double)lv, invert, gamma) >= 128.0)
+                bits |= DOTBIT[r][c];
+        }
+    }
+    return bits;
+}
+
+/* ------------------------------------------------------------------ */
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -749,7 +1193,8 @@ int main(int argc, char **argv)
         .ramp = NULL, .invert = 0, .dither = 0, .brightness = 0,
         .contrast = 100, .saturation = 100, .extractor = 0, .bg_set = 0,
         .bg_r = 0, .bg_g = 0, .bg_b = 0, .gamma = 1.0, .sharpen = 0.0,
-        .perceptual = 0, .color = COLOR_UNSET, .adaptive_edge = 0
+        .perceptual = 0, .color = COLOR_UNSET, .adaptive_edge = 0,
+        .protocol = PROTO_NONE
     };
     const char *imgpath = NULL;
 
@@ -771,6 +1216,7 @@ int main(int argc, char **argv)
         { "perceptual", no_argument, 0, OPT_PERCEPTUAL },
         { "color", required_argument, 0, OPT_COLOR },
         { "preset", required_argument, 0, OPT_PRESET },
+        { "protocol", required_argument, 0, OPT_PROTOCOL },
         { "plain", no_argument, 0, OPT_PLAIN },
         { "help", no_argument, 0, 'h' },
         { "version", no_argument, 0, 'V' },
@@ -812,10 +1258,12 @@ int main(int argc, char **argv)
                 opt.mode = MODE_LUMA;
             else if (!strcmp(optarg, "halfblock"))
                 opt.mode = MODE_HALF;
+            else if (!strcmp(optarg, "braille"))
+                opt.mode = MODE_BRAILLE;
             else {
                 fprintf(stderr,
                         "asciiify: unknown mode '%s' "
-                        "(truecolor|bgfill|256|luma|halfblock)\n",
+                        "(truecolor|bgfill|256|luma|halfblock|braille)\n",
                         optarg);
                 return 1;
             }
@@ -942,6 +1390,23 @@ int main(int argc, char **argv)
                 return 1;
             }
             break;
+        case OPT_PROTOCOL:
+            if (!strcmp(optarg, "auto"))
+                opt.protocol = PROTO_AUTO;
+            else if (!strcmp(optarg, "kitty"))
+                opt.protocol = PROTO_KITTY;
+            else if (!strcmp(optarg, "iterm"))
+                opt.protocol = PROTO_ITERM;
+            else if (!strcmp(optarg, "sixel"))
+                opt.protocol = PROTO_SIXEL;
+            else {
+                fprintf(stderr,
+                        "asciiify: unknown --protocol '%s' "
+                        "(kitty|iterm|sixel|auto)\n",
+                        optarg);
+                return 1;
+            }
+            break;
         case OPT_PLAIN:
             opt.mode = MODE_PLAIN;
             break;
@@ -983,6 +1448,20 @@ int main(int argc, char **argv)
         depth = DEPTH_TRUE; /* COLOR_ALWAYS or COLOR_UNSET */
     int eff_mode = (depth == DEPTH_NONE) ? MODE_PLAIN : opt.mode;
 
+    /* ---- graphics protocol resolution ----
+     * PROTO_AUTO detects kitty/iterm from the environment; when nothing
+     * is detected (or detection is not applicable) it falls back to the
+     * symbol pipeline with a one-line stderr note. Explicit protocols
+     * are used as given — sixel is explicit-only. */
+    int proto = opt.protocol;
+    if (proto == PROTO_AUTO) {
+        proto = detect_protocol();
+        if (proto == PROTO_NONE)
+            fprintf(stderr,
+                    "asciiify: no graphics protocol detected; "
+                    "rendering symbols\n");
+    }
+
     /* ---- load image ----
      * Everything is read into memory first: the pixel-count guard below
      * needs the raw bytes before stb can allocate anything. */
@@ -1001,6 +1480,8 @@ int main(int argc, char **argv)
     double *sh = NULL;   /* unsharp-masked glyph luma (--sharpen > 0 only) */
     unsigned char *blur = NULL, *luma = NULL;
     char *rowbuf = NULL;
+    unsigned char *png_pass = NULL; /* kitty/iterm: input PNG bytes */
+    size_t png_pass_len = 0;
     int rc = 0;
     if (!strcmp(imgpath, "-")) {
         membuf = slurp_stdin(&memlen);
@@ -1067,6 +1548,16 @@ int main(int argc, char **argv)
                 stbi_failure_reason());
         rc = 1;
         goto cleanup;
+    }
+    /* kitty/iterm passthrough: a PNG input with no EXIF rotation to
+     * apply is sent byte-identical — take ownership of the read buffer
+     * instead of freeing it (cleanup frees png_pass). Non-PNG inputs
+     * (and rotated JPEGs) go through the re-encode path instead. */
+    if ((proto == PROTO_KITTY || proto == PROTO_ITERM) && orient < 2 &&
+        memlen >= 8 && !memcmp(membuf, "\x89PNG\r\n\x1a\n", 8)) {
+        png_pass = membuf;
+        png_pass_len = memlen;
+        membuf = NULL;
     }
     free(membuf);
     membuf = NULL; /* cleanup label frees it too; free(NULL) is safe */
@@ -1155,6 +1646,21 @@ int main(int argc, char **argv)
                 "asciiify: output grid too large: %d x %d cells (max %u)\n",
                 cols, rows, MAX_GRID_CELLS);
         rc = 1;
+        goto cleanup;
+    }
+
+    /* ---- graphics protocol output (bypasses the symbol pipeline) ----
+     * kitty/iterm send PNG data; sixel renders the preprocessed RGBA
+     * onto the cols x rows cell grid (8x16 px per cell). Symbol options
+     * are ignored; the final flush check mirrors the symbol path. */
+    if (proto != PROTO_NONE) {
+        rc = render_protocol(proto, rgba, w, h, png_pass, png_pass_len,
+                             cols, rows);
+        if (rc == 0 && fflush(stdout) != 0) {
+            fprintf(stderr, "asciiify: cannot flush stdout: %s\n",
+                    strerror(errno));
+            rc = 1;
+        }
         goto cleanup;
     }
 
@@ -1264,9 +1770,10 @@ int main(int argc, char **argv)
      * pixel-space edge blur), then luma + amount*(luma - blur).
      * Strictly the glyph channel: cell_r/g/b and every emitted color
      * are untouched, and amount == 0 leaves this NULL so the default
-     * integer glyph path stays bit-identical. Ignored in halfblock mode
-     * (fixed glyph, no luma ramp). ---- */
-    if (opt.sharpen > 0.0 && opt.mode != MODE_HALF) {
+     * integer glyph path stays bit-identical. Ignored in halfblock and
+     * braille mode (fixed glyph, no luma ramp). ---- */
+    if (opt.sharpen > 0.0 && opt.mode != MODE_HALF &&
+        opt.mode != MODE_BRAILLE) {
         sh = malloc(ncell * sizeof(double));
         if (!sh) {
             fprintf(stderr, "asciiify: out of memory\n");
@@ -1294,8 +1801,10 @@ int main(int argc, char **argv)
     /* ---- optional dithering on the cell luma grid: Floyd-Steinberg
      * error diffusion or Bayer ordered thresholding. Only the glyph
      * channel is dithered; emitted colors stay the exact cell averages,
-     * so the fidelity guarantee is untouched. Ignored in halfblock mode. ---- */
-    if (opt.dither && opt.mode != MODE_HALF) {
+     * so the fidelity guarantee is untouched. Ignored in halfblock and
+     * braille mode (braille thresholds sub-cells itself, no ramp
+     * quantization to dither). ---- */
+    if (opt.dither && opt.mode != MODE_HALF && opt.mode != MODE_BRAILLE) {
         dl = malloc(ncell * sizeof(double));
         if (!dl) {
             fprintf(stderr, "asciiify: out of memory\n");
@@ -1356,8 +1865,11 @@ int main(int argc, char **argv)
     /* ---- luma + blur buffers (only needed for edge detection; cell
      * luminance is derived from the averaged color above). halfblock
      * mode never runs the edge pass: its two-color U+2580 is the
-     * feature and the edge glyph would overwrite it. ---- */
-    int edges_wanted = opt.edge_thresh > 0 && opt.mode != MODE_HALF;
+     * feature and the edge glyph would overwrite it. braille mode
+     * never runs it either: its U+2800 glyph comes from thresholded
+     * sub-cells, not the ramp. ---- */
+    int edges_wanted = opt.edge_thresh > 0 && opt.mode != MODE_HALF &&
+                       opt.mode != MODE_BRAILLE;
     blur = edges_wanted ? malloc(2 * npix) : NULL;
     if (edges_wanted && !blur) {
         fprintf(stderr, "asciiify: out of memory\n");
@@ -1497,6 +2009,7 @@ int main(int argc, char **argv)
              * matches the box-average path ((sum + cnt/2) / cnt). */
             int hr = 0, hg = 0, hb = 0, jr = 0, jg = 0, jb = 0;
             int half_mode = (opt.mode == MODE_HALF);
+            int br_mode = (opt.mode == MODE_BRAILLE);
             if (half_mode) {
                 int nrow = py1 - py0;
                 int th = (nrow + 1) / 2;
@@ -1538,8 +2051,19 @@ int main(int argc, char **argv)
             /* glyph choice */
             const char *cp;
             int clen;
+            char bglyph[3]; /* braille: U+2800 + dot bits (3-byte UTF-8) */
             if (half_mode) {
                 cp = "\xe2\x96\x80"; /* U+2580 UPPER HALF BLOCK */
+                clen = 3;
+            } else if (br_mode) {
+                /* U+2800 + 2x4 thresholded sub-cell dot bits; bright
+                 * sub-cells become dots (light fg on dark terminal). */
+                unsigned bits = braille_bits(rgba, w, px0, py0, px1, py1,
+                                             opt.invert, opt.gamma);
+                bglyph[0] = (char)0xE2;
+                bglyph[1] = (char)(0xA0 + (bits >> 6));
+                bglyph[2] = (char)(0x80 + (bits & 0x3F));
+                cp = bglyph;
                 clen = 3;
             } else if (use_edge) {
                 if (eorient < 2)
@@ -1730,6 +2254,10 @@ int main(int argc, char **argv)
                     }
                 }
                 break;
+            case MODE_BRAILLE:
+                /* braille dots are foreground glyphs (light on dark):
+                 * the cell's average RGB becomes the fg, same SGR as
+                 * truecolor. */
             case MODE_TRUECOLOR:
             default:
                 if (depth == DEPTH_256) {
@@ -1800,5 +2328,6 @@ cleanup:
     free(sh);
     free(blur); /* luma aliases into this allocation when edges are on */
     free(rowbuf);
+    free(png_pass); /* kitty/iterm: input PNG taken from membuf */
     return rc;
 }

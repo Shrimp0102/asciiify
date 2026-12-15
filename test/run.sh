@@ -389,4 +389,14 @@ if [ -f "$GEN/testsrc.png" ]; then
     pass "halfblock --color never (all U+2580, no ANSI)"
 fi
 
+# --- v1.3: braille mode + graphics protocols (need python3) ---
+if command -v python3 >/dev/null 2>&1; then
+    BIN="$BIN" python3 test/check_braille.py >/dev/null || fail "braille checks failed"
+    pass "braille mode (U+2800 sub-cell glyphs, bypasses, color policy)"
+    BIN="$BIN" python3 test/check_protocol.py >/dev/null || fail "protocol checks failed"
+    pass "graphics protocols (kitty/iterm/sixel/auto)"
+else
+    echo "skip: braille/protocol checks (need python3)"
+fi
+
 echo "ALL TESTS PASSED"
