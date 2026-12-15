@@ -4,6 +4,22 @@
 set -eu
 cd "$(dirname "$0")/.."
 BIN="${BIN:-./asciiify}"
+CHAFA="${CHAFA:-chafa}"
+export BIN CHAFA
+# Run a python check with output captured; dump it to stderr on failure so
+# CI logs carry real diagnostics (e.g. sanitizer reports) instead of just
+# the verdict.
+run_py() {
+    _log=$(mktemp)
+    _rc=0
+    "$@" >"$_log" 2>&1 || _rc=$?
+    if [ "$_rc" -ne 0 ]; then
+        echo "----- output of: $* -----" >&2
+        cat "$_log" >&2
+    fi
+    rm -f "$_log"
+    return "$_rc"
+}
 GEN=test/gen
 OUT=test/out
 mkdir -p "$GEN" "$OUT"
@@ -110,9 +126,9 @@ if [ -f "$GEN/testsrc.png" ]; then
 
     # v0.3: EXIF orientation + CIE76 quantizer (need python3 + PIL)
     if command -v python3 >/dev/null 2>&1 && python3 -c "import PIL" >/dev/null 2>&1; then
-        BIN="$BIN" python3 test/test_exif.py >/dev/null || fail "EXIF orientation test"
+        run_py python3 test/test_exif.py || fail "EXIF orientation test"
         pass "EXIF orientation"
-        BIN="$BIN" python3 test/test_quantize.py >/dev/null || fail "CIE76 quantizer test"
+        run_py python3 test/test_quantize.py || fail "CIE76 quantizer test"
         pass "CIE76 256 quantizer"
     else
         echo "skip: EXIF/quantizer tests (need python3 + PIL)"
@@ -158,8 +174,8 @@ if [ -f "$GEN/testsrc.png" ]; then
 
     # color accuracy (needs python3 + PIL; skip if absent)
     if command -v python3 >/dev/null 2>&1 && python3 -c "import PIL" >/dev/null 2>&1; then
-        BIN="$BIN" python3 test/check_colors.py "$IMG" 100 --edges-off >/dev/null || fail "color accuracy check"
-        BIN="$BIN" python3 test/check_colors.py "$GEN/mandelbrot.png" 120 >/dev/null || fail "color accuracy check (mandelbrot)"
+        run_py python3 test/check_colors.py "$IMG" 100 --edges-off || fail "color accuracy check"
+        run_py python3 test/check_colors.py "$GEN/mandelbrot.png" 120 || fail "color accuracy check (mandelbrot)"
         pass "color accuracy (exact cell averages)"
     else
         echo "skip: color accuracy check (python3/PIL unavailable)"
@@ -391,9 +407,9 @@ fi
 
 # --- v1.3: braille mode + graphics protocols (need python3) ---
 if command -v python3 >/dev/null 2>&1; then
-    BIN="$BIN" python3 test/check_braille.py >/dev/null || fail "braille checks failed"
+    run_py python3 test/check_braille.py || fail "braille checks failed"
     pass "braille mode (U+2800 sub-cell glyphs, bypasses, color policy)"
-    BIN="$BIN" python3 test/check_protocol.py >/dev/null || fail "protocol checks failed"
+    run_py python3 test/check_protocol.py || fail "protocol checks failed"
     pass "graphics protocols (kitty/iterm/sixel/auto)"
 else
     echo "skip: braille/protocol checks (need python3)"
@@ -401,7 +417,7 @@ fi
 
 # --- v1.4: QOI + baseline TIFF input (need python3; chafa optional) ---
 if command -v python3 >/dev/null 2>&1; then
-    BIN="$BIN" CHAFA="${CHAFA:-chafa}" python3 test/check_formats.py >/dev/null \
+    run_py python3 test/check_formats.py \
         && pass "QOI + TIFF input formats (chafa acceptance + render identity)" \
         || fail "format checks failed"
 else
@@ -410,7 +426,7 @@ fi
 
 # --- v1.5: dither controls (need python3) ---
 if command -v python3 >/dev/null 2>&1; then
-    BIN="$BIN" python3 test/check_dither.py >/dev/null \
+    run_py python3 test/check_dither.py \
         && pass "dither controls (--dither-intensity, --grain)" \
         || fail "dither control checks failed"
 else
