@@ -217,7 +217,7 @@ def main():
     report = []
     report.append("# asciiify benchmark")
     report.append("")
-    report.append(f"Date: {time.strftime('%Y-%m-%d %H:%M %Z')}  |  "
+    report.append(f"Date: {time.strftime('%Y-%m-%d %H:%M')}  |  "
                   f"cols: {args.cols}, reps: {args.reps} (min elapsed, "
                   f"{overhead*1000:.1f} ms spawn overhead subtracted)")
     report.append("")
@@ -366,12 +366,13 @@ def main():
                   "edges, cell averaging, SGR emission). Neither dominates; "
                   "asciiify already leads chafa on every fixture, so no "
                   "hot-loop changes were made (profile-before-changing rule).")
-    report.append("- **Where chafa still leads**: graphics protocols "
-                  "(Kitty/Sixel/iTerm2 render real images instead of "
-                  "character art), denser symbol classes (braille/sextant/"
-                  "quad) for per-cell detail, GIF animation, and broader "
-                  "input formats in typical builds — none of which "
-                  "asciiify's single-file, no-dependency scope covers yet. "
+    report.append("- **Where chafa still leads**: AVIF/WebP/SVG/XWD input "
+                  "formats in typical builds, GIF animation, and denser "
+                  "symbol classes (sextant/quad) for per-cell detail. "
+                  "asciiify v1.4.0 covers the rest of the old gap list: "
+                  "graphics protocols (Kitty/iTerm2/Sixel render real "
+                  "images instead of character art), braille mode, and "
+                  "built-in QOI + baseline TIFF decoders. "
                   "Visual quality: compare "
                   "`test/bench/previews/*.png` — same font and terminal "
                   "palette, source beside every mode.")

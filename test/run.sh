@@ -399,4 +399,13 @@ else
     echo "skip: braille/protocol checks (need python3)"
 fi
 
+# --- v1.4: QOI + baseline TIFF input (need python3; chafa optional) ---
+if command -v python3 >/dev/null 2>&1; then
+    BIN="$BIN" CHAFA="${CHAFA:-chafa}" python3 test/check_formats.py >/dev/null \
+        && pass "QOI + TIFF input formats (chafa acceptance + render identity)" \
+        || fail "format checks failed"
+else
+    echo "skip: format checks (need python3)"
+fi
+
 echo "ALL TESTS PASSED"

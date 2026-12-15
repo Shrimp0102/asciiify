@@ -67,7 +67,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-#define VERSION "1.3.0"
+#define VERSION "1.4.0"
 
 /* Refuse to decode images larger than this: stb allocates ~4 bytes per
  * pixel (plus slack) and we allocate more buffers on top, so absurd
@@ -618,6 +618,617 @@ static unsigned char *apply_exif_orientation(unsigned char *src, int *pw,
     *pw = nw;
     *ph = nh;
     return dst;
+}
+
+/* ------------------------------------------------------------------ */
+/* QOI + baseline TIFF input decoders (stb_image covers neither)      */
+/* ------------------------------------------------------------------ */
+
+/* QOI ("Quite Ok Image", spec at qoiformat.org): "qoif" magic, then
+ * width/height (4-byte BE), channels (3=RGB, 4=RGBA), colorspace.
+ * The pixel stream is byte-aligned opcodes over a 64-entry index cache
+ * and runs of the previous pixel; DIFF/LUMA deltas wrap modulo 256.
+ * The 8-byte end marker (7x 0x00 + 0x01) is ignored — the image is
+ * complete once w*h pixels are covered. Alpha is non-premultiplied,
+ * matching stb's PNG output, so renders stay comparable. */
+static unsigned char *qoi_decode(const unsigned char *p, size_t len,
+                                 int *ow, int *oh)
+{
+    if (len < 14 || memcmp(p, "qoif", 4) != 0)
+        return NULL;
+    uint32_t w = ((uint32_t)p[4] << 24) | ((uint32_t)p[5] << 16) |
+                 ((uint32_t)p[6] << 8) | (uint32_t)p[7];
+    uint32_t h = ((uint32_t)p[8] << 24) | ((uint32_t)p[9] << 16) |
+                 ((uint32_t)p[10] << 8) | (uint32_t)p[11];
+    int channels = p[12];
+    if (w == 0 || h == 0 || (channels != 3 && channels != 4))
+        return NULL;
+    if ((double)w * h > (double)MAX_PIXELS)
+        return NULL;
+    unsigned char *rgba = malloc((size_t)w * h * 4);
+    if (!rgba)
+        return NULL;
+    unsigned r = 0, g = 0, b = 0, a = 255; /* spec's initial pixel */
+    uint32_t idx[64] = {0};
+    size_t pos = 14, i = 0, npix = (size_t)w * h;
+    while (i < npix) {
+        if (pos >= len) {
+            free(rgba);
+            return NULL;
+        }
+        unsigned tag = p[pos++];
+        size_t run = 1;
+        if (tag == 0xFE) { /* QOI_OP_RGB */
+            if (pos + 2 >= len) {
+                free(rgba);
+                return NULL;
+            }
+            r = p[pos]; g = p[pos + 1]; b = p[pos + 2];
+            pos += 3;
+        } else if (tag == 0xFF) { /* QOI_OP_RGBA */
+            if (pos + 3 >= len) {
+                free(rgba);
+                return NULL;
+            }
+            r = p[pos]; g = p[pos + 1]; b = p[pos + 2]; a = p[pos + 3];
+            pos += 4;
+        } else if ((tag & 0xC0) == 0x00) { /* QOI_OP_INDEX */
+            uint32_t v = idx[tag & 0x3F];
+            r = v >> 24; g = v >> 16; b = v >> 8; a = v;
+        } else if ((tag & 0xC0) == 0x40) { /* QOI_OP_DIFF: 2-bit each, -2..1 */
+            r = (unsigned)((int)r + (int)((tag >> 4) & 3) - 2) & 255u;
+            g = (unsigned)((int)g + (int)((tag >> 2) & 3) - 2) & 255u;
+            b = (unsigned)((int)b + (int)(tag & 3) - 2) & 255u;
+        } else if ((tag & 0xC0) == 0x80) { /* QOI_OP_LUMA: 6-bit green delta */
+            if (pos >= len) {
+                free(rgba);
+                return NULL;
+            }
+            unsigned b1 = p[pos++];
+            int dg = (int)(tag & 0x3F) - 32;
+            int dr = dg + (int)((b1 >> 4) & 0xF) - 8;
+            int db = dg + (int)(b1 & 0xF) - 8;
+            r = (unsigned)((int)r + dr) & 255u;
+            g = (unsigned)((int)g + dg) & 255u;
+            b = (unsigned)((int)b + db) & 255u;
+        } else { /* QOI_OP_RUN: 0xC0 | (run-1), run 1..62 */
+            run = (size_t)(tag & 0x3F) + 1;
+        }
+        uint32_t hp = (r * 3u + g * 5u + b * 7u + a * 11u) % 64u;
+        idx[hp] = (r << 24) | (g << 16) | (b << 8) | a;
+        for (size_t k = 0; k < run && i < npix; k++) {
+            rgba[i * 4] = (unsigned char)r;
+            rgba[i * 4 + 1] = (unsigned char)g;
+            rgba[i * 4 + 2] = (unsigned char)b;
+            rgba[i * 4 + 3] = (unsigned char)a;
+            i++;
+        }
+    }
+    *ow = (int)w;
+    *oh = (int)h;
+    return rgba;
+}
+
+static unsigned char *tiff_fail(const char *why)
+{
+    fprintf(stderr, "asciiify: tiff: %s\n", why);
+    return NULL;
+}
+
+/* TIFF type sizes (bytes per element) */
+static int ttag_size(int type)
+{
+    switch (type) {
+    case 1: case 2: case 6: case 7: return 1; /* BYTE ASCII SBYTE UNDEF */
+    case 3: case 8: return 2;                 /* SHORT SSHORT */
+    case 4: case 9: return 4;                 /* LONG SLONG */
+    case 5: case 10: return 8;                /* RATIONAL SRATIONAL */
+    default: return 0;
+    }
+}
+
+/* Locate tag `want` in IFD0; returns a pointer to its data (inline in
+ * the value field when it fits, else at the stored offset) and sets
+ * the type and count outputs. NULL when absent or out of bounds. */
+static const unsigned char *
+tiff_tag(const unsigned char *buf, size_t len, int be, uint16_t want,
+         int *type, uint32_t *count)
+{
+    if (len < 8)
+        return NULL;
+    uint32_t ifd = tiff_u32(buf + 4, be);
+    if ((uint64_t)ifd + 2 > len)
+        return NULL;
+    int n = tiff_u16(buf + ifd, be);
+    if (n < 0 || (uint64_t)ifd + 2 + (uint64_t)n * 12 + 4 > len)
+        return NULL;
+    for (int i = 0; i < n; i++) {
+        const unsigned char *e = buf + ifd + 2 + (size_t)i * 12;
+        uint16_t tag = (uint16_t)tiff_u16(e, be);
+        uint16_t ty = (uint16_t)tiff_u16(e + 2, be);
+        uint32_t cnt = tiff_u32(e + 4, be);
+        int tsz = ttag_size(ty);
+        if (!tsz)
+            continue;
+        const unsigned char *data;
+        if ((uint64_t)cnt * tsz <= 4) {
+            data = e + 8; /* inline */
+        } else {
+            uint32_t off = tiff_u32(e + 8, be);
+            if ((uint64_t)off + (uint64_t)cnt * tsz > len)
+                continue;
+            data = buf + off;
+        }
+        if (tag == want) {
+            if (type)
+                *type = ty;
+            if (count)
+                *count = cnt;
+            return data;
+        }
+    }
+    return NULL;
+}
+
+/* First element of a numeric tag; `def` when absent/unparsable. */
+static long tiff_scalar(const unsigned char *buf, size_t len, int be,
+                        uint16_t tag, long def)
+{
+    int type;
+    uint32_t count;
+    const unsigned char *d = tiff_tag(buf, len, be, tag, &type, &count);
+    if (!d || count < 1)
+        return def;
+    if (type == 3)
+        return tiff_u16(d, be);
+    if (type == 4 || type == 9)
+        return (long)tiff_u32(d, be);
+    if (type == 1 || type == 6 || type == 7)
+        return d[0];
+    return def;
+}
+
+/* ColorMap entry (SHORT/LONG may hold 0..65535; caller shifts as needed) */
+static unsigned tiff_cmap_val(const unsigned char *cmap, int type, int be,
+                              uint32_t i)
+{
+    if (type == 3)
+        return tiff_u16(cmap + i * 2, be);
+    if (type == 4)
+        return tiff_u32(cmap + i * 4, be);
+    return cmap[i];
+}
+
+/* Bit-packed sample (palette modes): MSB-first within each byte. */
+static unsigned tiff_getbits(const unsigned char *row, uint32_t x, int bps)
+{
+    unsigned v = 0;
+    for (int i = 0; i < bps; i++) {
+        size_t bp = (size_t)x * bps + i;
+        v = (v << 1) | ((row[bp / 8] >> (7 - (int)(bp % 8))) & 1);
+    }
+    return v;
+}
+
+static unsigned char tiff_rev8(unsigned char b)
+{
+    b = (unsigned char)((b & 0xF0) >> 4 | (b & 0x0F) << 4);
+    b = (unsigned char)((b & 0xCC) >> 2 | (b & 0x33) << 2);
+    b = (unsigned char)((b & 0xAA) >> 1 | (b & 0x55) << 1);
+    return b;
+}
+
+/* PackBits (compression 32773) into the caller's buffer; short input
+ * or output overflow zero-fills the remainder. Returns bytes written. */
+static int tiff_packbits(const unsigned char *in, size_t len,
+                         unsigned char *out, size_t out_cap)
+{
+    size_t op = 0, ip = 0;
+    while (ip < len && op < out_cap) {
+        int n = (int)(signed char)in[ip++];
+        if (n >= 0) { /* copy n+1 literals */
+            size_t cnt = (size_t)n + 1;
+            if (ip + cnt > len)
+                break;
+            if (op + cnt > out_cap)
+                cnt = out_cap - op;
+            memcpy(out + op, in + ip, cnt);
+            ip += cnt;
+            op += cnt;
+        } else if (n != -128) { /* repeat next byte 1-n times; -128 = no-op */
+            size_t cnt = (size_t)(1 - n);
+            if (op + cnt > out_cap)
+                cnt = out_cap - op;
+            memset(out + op, in[ip], cnt);
+            ip++;
+            op += cnt;
+        }
+    }
+    while (op < out_cap)
+        out[op++] = 0;
+    return (int)op;
+}
+
+/* TIFF LZW (compression 5), libtiff-compatible: codes are MSB-first
+ * within the byte stream, CLEAR=256, EOI=257, first free code 258.
+ * Code width runs 9->12 bits and is bumped one entry early (Aldus
+ * behaviour libtiff implements: after storing entries 510/1022/2046).
+ * Strings are (prefix, first-char, last-char) chains; the KwKwK case
+ * (code == next free entry) appends the old string's first char.
+ * Strips missing their EOI are tolerated (zero-filled remainder). */
+static int tiff_lzw(const unsigned char *in, size_t len,
+                    unsigned char *out, size_t out_cap)
+{
+    enum { ENT = 4096 };
+    int prefix[ENT];
+    unsigned char firstch[ENT], lastch[ENT];
+    for (int i = 0; i < 256; i++) {
+        prefix[i] = -1;
+        firstch[i] = (unsigned char)i;
+        lastch[i] = (unsigned char)i;
+    }
+    int *stack = malloc(out_cap + 1);
+    if (!stack)
+        return 0;
+    size_t op = 0, bitpos = 0;
+    int nbits = 9, next = 258, old = -1;
+    size_t total_bits = len * 8;
+    while (op < out_cap) {
+        if (bitpos + (size_t)nbits > total_bits)
+            break; /* ran out of data (strip lacked EOI) */
+        int code = 0;
+        for (int i = 0; i < nbits; i++) {
+            size_t bp = bitpos + (size_t)i;
+            code = (code << 1) | ((in[bp / 8] >> (7 - (int)(bp % 8))) & 1);
+        }
+        bitpos += (size_t)nbits;
+        if (code == 256) { /* CLEAR: reset table and width */
+            nbits = 9;
+            next = 258;
+            old = -1;
+            if (bitpos + 9 > total_bits)
+                break;
+            code = 0;
+            for (int i = 0; i < 9; i++) {
+                size_t bp = bitpos + (size_t)i;
+                code = (code << 1) | ((in[bp / 8] >> (7 - (int)(bp % 8))) & 1);
+            }
+            bitpos += 9;
+            if (code == 257)
+                break;
+            out[op++] = (unsigned char)(code & 0xFF);
+            old = code;
+            continue;
+        }
+        if (code == 257)
+            break; /* EOI */
+        if (code > next || (code >= 256 && old < 0)) {
+            free(stack);
+            while (op < out_cap)
+                out[op++] = 0;
+            return (int)op; /* corrupt code: stop, zero-fill */
+        }
+        /* emit string(code): chain walk, last chars in reverse order.
+         * KwKwK (code == next free entry): the entry being created is
+         * string(old) + its first char — emit string(old), then it. */
+        size_t sp = 0;
+        for (int c = (code == next) ? old : code; c >= 0; ) {
+            stack[sp++] = c;
+            c = prefix[c];
+        }
+        while (sp > 0 && op < out_cap) {
+            int cc = stack[--sp];
+            out[op++] = lastch[cc];
+        }
+        if (code == next && op < out_cap)
+            out[op++] = firstch[old]; /* KwKwK tail */
+        if (op >= out_cap)
+            break;
+        /* add entry: string(old) + first char of string(code) */
+        if (old >= 0 && next < ENT) {
+            prefix[next] = old;
+            firstch[next] = firstch[old];
+            lastch[next] = (code == next) ? firstch[old] : firstch[code];
+            next++;
+            if (nbits < 12 && next >= (1 << nbits) - 1)
+                nbits++;
+        }
+        old = code;
+    }
+    free(stack);
+    while (op < out_cap)
+        out[op++] = 0;
+    return (int)op;
+}
+
+/* Baseline TIFF: II/MM byte order, IFD0, strip-organized. Supports
+ * compression none/PackBits/LZW; BitsPerSample 1/2/4/8/16 (sub-byte
+ * only with a palette); photometric 0/1/2/3; contiguous and planar
+ * layouts; FillOrder 1/2. Clean errors (NULL + stderr) for Deflate,
+ * horizontal predictor, tiles, and float samples. */
+static unsigned char *tiff_decode(const unsigned char *buf, size_t len,
+                                  int *ow, int *oh)
+{
+    if (len < 8)
+        return tiff_fail("file too small");
+    int be = (buf[0] == 'M');
+    if (tiff_u16(buf + 2, be) != 42)
+        return tiff_fail("bad magic");
+    int type;
+    uint32_t count;
+    const unsigned char *d;
+
+    d = tiff_tag(buf, len, be, 256, &type, &count); /* ImageWidth */
+    if (!d || (type != 3 && type != 4) || count < 1)
+        return tiff_fail("missing ImageWidth");
+    uint32_t w = type == 3 ? (uint32_t)tiff_u16(d, be) : tiff_u32(d, be);
+    d = tiff_tag(buf, len, be, 257, &type, &count); /* ImageLength */
+    if (!d || (type != 3 && type != 4) || count < 1)
+        return tiff_fail("missing ImageLength");
+    uint32_t h = type == 3 ? (uint32_t)tiff_u16(d, be) : tiff_u32(d, be);
+    if (!w || !h || (double)w * h > (double)MAX_PIXELS)
+        return tiff_fail("dimensions too large");
+
+    d = tiff_tag(buf, len, be, 258, &type, &count); /* BitsPerSample */
+    if (!d || count < 1)
+        return tiff_fail("missing BitsPerSample");
+    uint32_t spp_tags = count;
+    int bps0 = -1;
+    for (uint32_t i = 0; i < count; i++) {
+        int b = type == 3 ? tiff_u16(d + (size_t)i * 2, be)
+                : type == 4 ? (int)tiff_u32(d + (size_t)i * 4, be) : -1;
+        if (i > 0 && b != bps0)
+            return tiff_fail("mixed BitsPerSample unsupported");
+        bps0 = b;
+        if (b != 1 && b != 2 && b != 4 && b != 8 && b != 16)
+            return tiff_fail("BitsPerSample must be 1/2/4/8/16");
+    }
+
+    int spp = (int)tiff_scalar(buf, len, be, 277, 1); /* SamplesPerPixel */
+    if (spp < 1 || spp > 4)
+        return tiff_fail("SamplesPerPixel out of range");
+    if (spp_tags >= 1 && (uint32_t)spp != spp_tags)
+        return tiff_fail("SamplesPerPixel/BitsPerSample count mismatch");
+    int photo = (int)tiff_scalar(buf, len, be, 262, 1);
+    if (photo < 0 || photo > 3)
+        return tiff_fail("bad PhotometricInterpretation");
+    if (photo == 2 && spp != 3)
+        return tiff_fail("RGB photometric needs SamplesPerPixel 3");
+    if ((photo == 0 || photo == 1) && spp != 1 && spp != 3)
+        return tiff_fail("grayscale photometric needs SamplesPerPixel 1/3");
+    int comp = (int)tiff_scalar(buf, len, be, 259, 1);
+    if (comp != 1 && comp != 5 && comp != 32773) {
+        if (comp == 32946)
+            return tiff_fail("Deflate compression unsupported "
+                             "(re-save as none/PackBits/LZW)");
+        return tiff_fail("unsupported compression");
+    }
+    if (tiff_scalar(buf, len, be, 317, 1) != 1)
+        return tiff_fail("horizontal predictor unsupported");
+    if (tiff_scalar(buf, len, be, 339, 1) != 1)
+        return tiff_fail("float/special SampleFormat unsupported");
+    int planar = (int)tiff_scalar(buf, len, be, 284, 1);
+    if (planar != 1 && planar != 2)
+        return tiff_fail("bad PlanarConfiguration");
+    int fillorder = (int)tiff_scalar(buf, len, be, 266, 1);
+    if (fillorder != 1 && fillorder != 2)
+        return tiff_fail("bad FillOrder");
+
+    const unsigned char *cmap = NULL;
+    int cmap_type = 0;
+    uint32_t cmap_count = 0;
+    if (photo == 3) {
+        cmap = tiff_tag(buf, len, be, 320, &cmap_type, &cmap_count);
+        if (!cmap || cmap_count < 3)
+            return tiff_fail("palette without ColorMap");
+        if (bps0 > 8)
+            return tiff_fail("palette BitsPerSample > 8 unsupported");
+    } else if (bps0 < 8) {
+        return tiff_fail("sub-byte samples need a palette photometric");
+    }
+
+    d = tiff_tag(buf, len, be, 273, &type, &count); /* StripOffsets */
+    if (!d) {
+        int t2;
+        uint32_t c2;
+        if (tiff_tag(buf, len, be, 322, &t2, &c2))
+            return tiff_fail("tiled TIFF unsupported");
+        return tiff_fail("missing StripOffsets");
+    }
+    uint32_t nstrips = count;
+    d = tiff_tag(buf, len, be, 279, &type, &count); /* StripByteCounts */
+    if (!d || count != nstrips)
+        return tiff_fail("StripByteCounts mismatch");
+    int sbc_type = type;
+    if (nstrips == 0)
+        return tiff_fail("no strips");
+
+    uint32_t *offs = malloc(nstrips * sizeof(uint32_t));
+    uint32_t *sbc = malloc(nstrips * sizeof(uint32_t));
+    if (!offs || !sbc) {
+        free(offs);
+        free(sbc);
+        return tiff_fail("out of memory");
+    }
+    {
+        int t3;
+        uint32_t c3;
+        const unsigned char *od =
+            tiff_tag(buf, len, be, 273, &t3, &c3);
+        for (uint32_t i = 0; i < nstrips; i++)
+            offs[i] = t3 == 3 ? (uint32_t)tiff_u16(od + (size_t)i * 2, be)
+                              : tiff_u32(od + (size_t)i * 4, be);
+    }
+    for (uint32_t i = 0; i < nstrips; i++)
+        sbc[i] = sbc_type == 3 ? (uint32_t)tiff_u16(d + (size_t)i * 2, be)
+                               : tiff_u32(d + (size_t)i * 4, be);
+
+    uint32_t rps = (uint32_t)tiff_scalar(buf, len, be, 278, (long)h);
+    if (rps == 0 || rps > h)
+        rps = h;
+    uint32_t npp = (planar == 2) ? nstrips / (uint32_t)spp : nstrips;
+    if (npp == 0)
+        return tiff_fail("no strips per plane");
+
+    /* largest decompressed strip (planar strips carry one plane: w
+     * samples per row, not w*spp) */
+    size_t maxdec = 0;
+    for (uint32_t i = 0; i < nstrips; i++) {
+        uint32_t row0 = (i % npp) * rps;
+        if (row0 >= h)
+            continue;
+        uint32_t rows = rps < h - row0 ? rps : h - row0;
+        size_t dec = bps0 >= 8
+                         ? (size_t)rows * w
+                             * (planar == 2 ? 1u : (size_t)spp)
+                             * (size_t)(bps0 / 8)
+                         : ((size_t)rows * w * (size_t)bps0 + 7) / 8;
+        if (dec > maxdec)
+            maxdec = dec;
+    }
+    unsigned char *tmp = malloc(maxdec + 8);
+    uint16_t *samples = calloc((size_t)w * h * (size_t)spp, 2);
+    unsigned char *rgba = malloc((size_t)w * h * 4);
+    if (!tmp || !samples || !rgba) {
+        free(tmp);
+        free(samples);
+        free(rgba);
+        return tiff_fail("out of memory");
+    }
+
+    for (uint32_t i = 0; i < nstrips; i++) {
+        uint32_t plane = (planar == 2) ? i / npp : 0;
+        uint32_t row0 = (i % npp) * rps;
+        if (row0 >= h)
+            continue;
+        uint32_t rows = rps < h - row0 ? rps : h - row0;
+        size_t rowbytes = bps0 >= 8
+                              ? (size_t)w
+                                  * (planar == 2 ? 1u : (size_t)spp)
+                                  * (size_t)(bps0 / 8)
+                              : ((size_t)w * (size_t)bps0 + 7) / 8;
+        size_t dec = rowbytes * rows;
+        if ((uint64_t)offs[i] + sbc[i] > len) {
+            free(tmp);
+            free(samples);
+            free(rgba);
+            return tiff_fail("strip out of bounds");
+        }
+        const unsigned char *src = buf + offs[i];
+        if (comp == 1) {
+            if (sbc[i] < dec) {
+                free(tmp);
+                free(samples);
+                free(rgba);
+                return tiff_fail("truncated strip");
+            }
+            memcpy(tmp, src, dec);
+        } else if (comp == 32773) {
+            tiff_packbits(src, sbc[i], tmp, dec);
+        } else {
+            tiff_lzw(src, sbc[i], tmp, dec);
+        }
+        if (fillorder == 2)
+            for (size_t j = 0; j < dec; j++)
+                tmp[j] = tiff_rev8(tmp[j]);
+        /* scatter samples into the w*h*spp grid (interleaved/planes) */
+        for (uint32_t y = 0; y < rows; y++) {
+            const unsigned char *sb = tmp + (size_t)y * rowbytes;
+            if (bps0 == 8) {
+                if (planar == 2) {
+                    uint16_t *dst = samples + (size_t)plane * w * h +
+                                    (size_t)(row0 + y) * w;
+                    for (uint32_t x = 0; x < w; x++)
+                        dst[x] = sb[x];
+                } else {
+                    uint16_t *dst = samples + ((size_t)(row0 + y) * w) * spp;
+                    for (size_t x = 0; x < (size_t)w * spp; x++)
+                        dst[x] = sb[x];
+                }
+            } else if (bps0 == 16) {
+                if (planar == 2) {
+                    uint16_t *dst = samples + (size_t)plane * w * h +
+                                    (size_t)(row0 + y) * w;
+                    for (uint32_t x = 0; x < w; x++)
+                        dst[x] = (uint16_t)tiff_u16(sb + (size_t)x * 2, be);
+                } else {
+                    for (uint32_t x = 0; x < w; x++)
+                        for (int s = 0; s < spp; s++) {
+                            uint16_t v = (uint16_t)tiff_u16(
+                                sb + ((size_t)x * spp + s) * 2, be);
+                            samples[((size_t)(row0 + y) * w + x) * spp + s] =
+                                v;
+                        }
+                }
+            } else { /* 1/2/4-bit palette indices */
+                for (uint32_t x = 0; x < w; x++)
+                    samples[planar == 2
+                                ? (size_t)plane * w * h +
+                                      (size_t)(row0 + y) * w + x
+                                : (size_t)(row0 + y) * w + x] =
+                        tiff_getbits(sb, x, bps0);
+            }
+        }
+    }
+
+    /* colormap normalization: SHORT/LONG maps may hold 0..65535 */
+    int cmap_shift = 0;
+    if (photo == 3) {
+        unsigned mx = 0;
+        for (uint32_t i = 0; i < cmap_count; i++) {
+            unsigned v = tiff_cmap_val(cmap, cmap_type, be, i);
+            if (v > mx)
+                mx = v;
+        }
+        cmap_shift = (cmap_type != 1 && mx > 255) ? 8 : 0;
+    }
+
+    for (size_t px = 0; px < (size_t)w * h; px++) {
+        unsigned v[3] = {0, 0, 0};
+        for (int s = 0; s < spp && s < 3; s++) {
+            v[s] = planar == 2 ? samples[(size_t)s * w * h + px]
+                               : samples[px * (size_t)spp + s];
+            if (bps0 == 16)
+                v[s] >>= 8;
+        }
+        if (photo == 0)
+            for (int s = 0; s < spp && s < 3; s++)
+                v[s] = 255u - v[s];
+        unsigned char *dst = rgba + px * 4;
+        if (photo == 3) {
+            uint32_t nent = cmap_count / 3;
+            unsigned idx = v[0];
+            if (nent && idx >= nent)
+                idx = nent - 1;
+            dst[0] = (unsigned char)((tiff_cmap_val(cmap, cmap_type, be, idx)
+                                      >> cmap_shift) & 255);
+            dst[1] = (unsigned char)(
+                (tiff_cmap_val(cmap, cmap_type, be, idx + nent)
+                 >> cmap_shift) & 255);
+            dst[2] = (unsigned char)(
+                (tiff_cmap_val(cmap, cmap_type, be, idx + 2 * nent)
+                 >> cmap_shift) & 255);
+        } else if (photo == 2) {
+            dst[0] = (unsigned char)(v[0] & 255);
+            dst[1] = (unsigned char)(v[1] & 255);
+            dst[2] = (unsigned char)(v[2] & 255);
+        } else { /* photometric 0/1 */
+            if (spp == 3) {
+                dst[0] = (unsigned char)(v[0] & 255);
+                dst[1] = (unsigned char)(v[1] & 255);
+                dst[2] = (unsigned char)(v[2] & 255);
+            } else {
+                dst[0] = dst[1] = dst[2] = (unsigned char)(v[0] & 255);
+            }
+        }
+        dst[3] = 255;
+    }
+
+    free(tmp);
+    free(samples);
+    *ow = (int)w;
+    *oh = (int)h;
+    return rgba;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1542,12 +2153,37 @@ int main(int argc, char **argv)
     }
     int is_jpeg = memlen >= 2 && membuf[0] == 0xFF && membuf[1] == 0xD8;
     int orient = is_jpeg ? jpeg_exif_orientation(membuf, memlen) : 0;
-    rgba = stbi_load_from_memory(membuf, (int)memlen, &w, &h, &comp, 4);
-    if (!rgba || w <= 0 || h <= 0) {
-        fprintf(stderr, "asciiify: cannot load '%s': %s\n", imgpath,
-                stbi_failure_reason());
-        rc = 1;
-        goto cleanup;
+    /* QOI and baseline TIFF: stb_image covers neither — decode here.
+     * Detection is by magic; the decoders re-validate everything. */
+    int is_qoi = memlen >= 14 && !memcmp(membuf, "qoif", 4);
+    int is_tiff = memlen >= 4 &&
+        ((membuf[0] == 'I' && membuf[1] == 'I') ||
+         (membuf[0] == 'M' && membuf[1] == 'M')) &&
+        (membuf[0] == 'I' ? (membuf[2] == 42 && membuf[3] == 0)
+                          : (membuf[2] == 0 && membuf[3] == 42));
+    if (is_qoi) {
+        rgba = qoi_decode(membuf, memlen, &w, &h);
+        if (!rgba) {
+            fprintf(stderr, "asciiify: cannot load '%s': bad QOI\n", imgpath);
+            rc = 1;
+            goto cleanup;
+        }
+        comp = 4;
+    } else if (is_tiff) {
+        rgba = tiff_decode(membuf, memlen, &w, &h);
+        if (!rgba) {
+            rc = 1; /* reason already reported on stderr by tiff_decode */
+            goto cleanup;
+        }
+        comp = 4;
+    } else {
+        rgba = stbi_load_from_memory(membuf, (int)memlen, &w, &h, &comp, 4);
+        if (!rgba || w <= 0 || h <= 0) {
+            fprintf(stderr, "asciiify: cannot load '%s': %s\n", imgpath,
+                    stbi_failure_reason());
+            rc = 1;
+            goto cleanup;
+        }
     }
     /* kitty/iterm passthrough: a PNG input with no EXIF rotation to
      * apply is sent byte-identical — take ownership of the read buffer

@@ -2,7 +2,9 @@
 
 Render any image as colored ASCII in your terminal. Single C file, no runtime
 dependencies beyond libc, truecolor output, Scharr edge enhancement, dithering
-(Floyd–Steinberg / ordered / blue-noise), and glyph clarity controls.
+(Floyd–Steinberg / ordered / blue-noise), braille mode, terminal graphics
+protocols (kitty/iTerm2/sixel), built-in QOI + TIFF decoders, and glyph
+clarity controls.
 
 ![asciiify: input vs output](docs/demo-hero.png)
 
@@ -34,7 +36,7 @@ directional block glyphs.*
 - **Preprocessing.** `--brightness`, `--contrast`, `--saturation` adjust the
   image before sampling; `--bg R,G,B` composites alpha transparency onto a
   background color instead of ignoring it.
-- **Minimal resources.** One `.c` file, ~96 KB binary, no libraries beyond
+- **Minimal resources.** One `.c` file, ~120 KB binary, no libraries beyond
   libc + libm, single pass over the image. A 4K frame renders in ~0.3 s.
 - **Aspect-correct geometry.** Accounts for terminal glyphs being ~2:1
   (tunable with `--aspect`).
@@ -55,6 +57,11 @@ directional block glyphs.*
   40–80 columns — glyphs change, emitted colors stay bit-exact.
 - **Five glyph ramps** — classic, blocks, simple, progressive-braille `dots`,
   or any custom string.
+- **Built-in QOI and TIFF decoders.** QOI and baseline TIFF decode
+  in-process with no library: uncompressed, PackBits, and LZW compression;
+  1/8/16-bit samples; grayscale, RGB, RGBA, and palettized images; both byte
+  orders; multi-strip and planar layouts; EXIF orientation. Corrupt or
+  truncated files fail with a clean error instead of garbage output.
 - **Works on anything stb_image decodes**: PNG, JPEG, BMP, TGA, GIF, PSD,
   HDR, and more — plus stdin, for piping video frames. JPEG EXIF orientation
   tags (phone/camera rotation) are applied automatically, so photos render
@@ -177,14 +184,14 @@ xxrrrjjjjffffttt////\\\\\\\||||(((((()))))))))))(((((((()))))))((((|||\\\\\///tt
 Requires a C11 compiler (`cc`, `gcc`, or `clang`) and libc + libm — nothing
 else. Image decoding is vendored
 ([stb_image](https://github.com/nothings/stb), public domain), so the whole
-program is two source files. Works on Linux, macOS, and WSL.
+program is three source files. Works on Linux, macOS, and WSL.
 
 **Quick install with curl** — download the latest release source, build, and
 install to `/usr/local/bin`:
 
 ```sh
-curl -fsSL https://github.com/Shrimp0102/asciiify/archive/refs/tags/v1.3.0.tar.gz | tar xz
-cd asciiify-1.3.0
+curl -fsSL https://github.com/Shrimp0102/asciiify/archive/refs/tags/v1.4.0.tar.gz | tar xz
+cd asciiify-1.4.0
 make
 sudo make install
 ```
@@ -195,20 +202,21 @@ No `sudo`? Install into your home directory instead (no root needed):
 make install PREFIX="$HOME/.local"    # -> ~/.local/bin/asciiify
 ```
 
-**Try it without cloning** — fetch the two source files straight from the
+**Try it without cloning** — fetch the three source files straight from the
 repo and compile in place:
 
 ```sh
 mkdir asciiify && cd asciiify
-curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.3.0/asciiify.c
-curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.3.0/stb_image.h
+curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.4.0/asciiify.c
+curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.4.0/stb_image.h
+curl -fsSLO https://raw.githubusercontent.com/Shrimp0102/asciiify/v1.4.0/stb_image_write.h
 cc -O2 -std=c11 -o asciiify asciiify.c -lm
 ./asciiify photo.jpg
 ```
 
-To install a different version, swap `v1.3.0` for any tag
+To install a different version, swap `v1.4.0` for any tag
 (`git ls-remote --tags https://github.com/Shrimp0102/asciiify.git` lists
-them). The binary is ~96 KB with no runtime dependencies — copy it anywhere.
+them). The binary is ~120 KB with no runtime dependencies — copy it anywhere.
 
 ## Build from source
 
@@ -376,7 +384,8 @@ Measured comparison against chafa (speed, memory, output size, previews):
 
 ## How it works
 
-1. **Decode** to RGBA8 via stb_image.
+1. **Decode** to RGBA8 — built-in decoders handle QOI and baseline TIFF;
+   everything else goes through stb_image.
 2. **Preprocess** (optional): composite alpha onto `--bg`, then apply
    contrast → brightness → saturation, clamped to 0–255.
 3. **Grid**: split the image into `cols × rows` cells. Rows are scaled by the
@@ -447,9 +456,9 @@ python3 scripts/benchmark.py            # chafa/jp2a optional; skipped if absent
 Headline (80 columns, 5 reps, min elapsed): asciiify renders 1.5–7× faster
 than chafa at matched grids with ~25% lower peak RSS, and its diff-tracked
 SGR output is smaller than chafa's full-color output on every fixture.
-chafa leads on 256-color compactness and animation; asciiify matches or
-leads on speed, color fidelity guarantees, footprint, graphics protocols
-(kitty/iTerm2/sixel), and braille output.
+chafa leads on AVIF/WebP/SVG input and 256-color compactness; asciiify
+matches or leads on speed, color fidelity guarantees, footprint, graphics
+protocols (kitty/iTerm2/sixel), braille output, and QOI/TIFF input.
 
 ## Tests
 
@@ -458,7 +467,7 @@ leads on speed, color fidelity guarantees, footprint, graphics protocols
 - CLI behavior (help, version, argument validation, exit codes)
 - grid geometry (cols/rows/aspect math)
 - SGR emission and stdin piping
-- all four output modes
+- all output modes
 - dithering (`fs`/`bayer`/`blue` — verifies the texture actually changes),
   preprocessing (brightness/contrast/saturation), alpha compositing (`--bg`),
   median extractor, braille `dots` ramp
@@ -493,6 +502,14 @@ leads on speed, color fidelity guarantees, footprint, graphics protocols
   (solid-color pens, xterm-256 palette formula), `auto` detection matrix
   (kitty/iTerm env vars, symbol fallback + stderr note), sixel raster cap,
   and symbol-option bypass
+- QOI + TIFF input (`test/check_formats.py`): Python encoders emit spec-
+  conforming fixtures — QOI (all six op codes, 3/4-channel) and baseline
+  TIFF (both byte orders, uncompressed/PackBits/LZW incl. the Aldus
+  off-by-one table expansion and KwKwK, 1/8/16-bit, gray/RGB/RGBA/palette,
+  multi-strip, planar, FillOrder 2, WhiteIsZero) — each cross-checked for
+  render identity against the equivalent PNG (byte-identical output), plus
+  chafa acceptance checks (skipped when chafa is absent), stdin equality,
+  and clean-failure checks for corrupt/truncated/unsupported files
 - **color accuracy**: `test/check_colors.py` re-implements the cell geometry
   and rounding in Python, parses the emitted ANSI stream, and asserts every
   cell matches the source image's box average (currently exact, delta 0).
