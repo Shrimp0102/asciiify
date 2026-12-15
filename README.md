@@ -453,12 +453,12 @@ python3 scripts/gen_bench_fixtures.py   # deterministic fixtures
 python3 scripts/benchmark.py            # chafa/jp2a optional; skipped if absent
 ```
 
-Headline (80 columns, 5 reps, min elapsed): asciiify renders 1.5–7× faster
-than chafa at matched grids with ~25% lower peak RSS, and its diff-tracked
-SGR output is smaller than chafa's full-color output on every fixture.
-chafa leads on AVIF/WebP/SVG input and 256-color compactness; asciiify
-matches or leads on speed, color fidelity guarantees, footprint, graphics
-protocols (kitty/iTerm2/sixel), braille output, and QOI/TIFF input.
+Headline (80 columns, 5 reps, min elapsed): asciiify renders 1.6–8.5× faster
+than chafa at matched grids with 14 MB peak RSS vs chafa's 18–22 MB, and its
+diff-tracked SGR output is smaller than chafa's full-color output on every
+fixture. chafa leads on AVIF/WebP/SVG input and 256-color compactness;
+asciiify matches or leads on speed, color fidelity guarantees, footprint,
+graphics protocols (kitty/iTerm2/sixel), braille output, and QOI/TIFF input.
 
 ## Tests
 
